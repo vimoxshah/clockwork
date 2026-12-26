@@ -309,9 +309,10 @@ describe('office hours is described as the code implements it', () => {
     // does NOT do the thing the words "INSERT OR IGNORE" would otherwise match.
     const code = (s: string): string => s.replace(/^\s*\/\/.*$/gm, '');
     const quiet = code(src.slice(src.indexOf('if (qh && inQuietWindow'), src.indexOf('// Office hours (F3')));
-    const office = code(
-      src.slice(src.indexOf('const officeShift = shiftForApproval'), src.indexOf('this.enqueue(task, sched, fireAt, now, false, 0);')),
-    );
+    const officeStart = src.indexOf('const officeShift = shiftForApproval');
+    const officeEnd = src.indexOf('if (task.overlap_policy', officeStart);
+    expect(officeEnd, 'missing end of the office-hours branch').toBeGreaterThan(officeStart);
+    const office = code(src.slice(officeStart, officeEnd));
     // The SQL is written with escaped quotes in the source, so match loosely.
     const ONCE_GUARD = /kind\s*!=\s*\\?'once\\?'/;
     expect(
