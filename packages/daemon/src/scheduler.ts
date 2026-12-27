@@ -131,24 +131,24 @@ export class Scheduler {
       .prepare('SELECT * FROM tasks WHERE id = ?')
       .get(sched.task_id) as unknown as TaskRow;
 
-    let claimed = false;
-    let late = false;
-    let coveredCount = 0;
+    // Publish only after COMMIT. A failed fire must remain due, without
+    // a partial claim or a notification about work that rolled back.
+    const notices: Parameters<SchedulerDeps['notify']>[] = [];
+    const notify: SchedulerDeps['notify'] = (...args) => { notices.push(args); };
 
     const tx = this.deps.db.transaction(() => {
-      const info = claimStmt.run(sched.id, fireAt, now);
-      claimed = info.changes === 1;
+      const claimed = claimStmt.run(sched.id, fireAt, now).changes === 1;
       if (!claimed) return; // already claimed by a previous crash-recovered pass
 
       const staleBy = now - fireAt;
-      late = staleBy > GRACE_MS;
+      const late = staleBy > GRACE_MS;
+      let shouldRun = true;
 
       if (late) {
         // Missed-window analysis + COALESCING RULE (S-10/S-11):
         // claim every other past occurrence up to now as coalesced; at most ONE
         // catch-up run fires per schedule.
         const past = occurrencesBetween(scheduleLike(sched), fireAt, now, 1000);
-        coveredCount = Math.max(0, past.length - 1);
         const covStmt = this.deps.db.prepare(
           `INSERT OR IGNORE INTO schedule_occurrences (schedule_id, occurrence_at, disposition, claimed_at)
            VALUES (?, ?, 'coalesced', ?)`,
@@ -168,11 +168,11 @@ export class Scheduler {
             this.deps.db
               .prepare(`UPDATE schedule_occurrences SET disposition='missed', run_id=? WHERE schedule_id=? AND occurrence_at=?`)
               .run(runId, sched.id, fireAt);
-            this.deps.notify('ask_user', task.name, `Missed ${new Date(fireAt).toISOString()}; run late?`);
+            notify('ask_user', task.name, `Missed ${new Date(fireAt).toISOString()}; run late?`);
           } else {
-            this.deps.notify('missed', task.name, `Skipped: machine slept past window (${Math.round(staleBy / 60000)}m).`);
+            notify('missed', task.name, `Skipped: machine slept past window (${Math.round(staleBy / 60000)}m).`);
           }
-          claimed = false; // no run enqueued from the main path
+          shouldRun = false;
         }
       }
 
@@ -181,7 +181,7 @@ export class Scheduler {
       if (next == null && sched.kind !== 'once') {
         // S-24: RRULE exhausted → auto-disable + inbox note
         this.deps.db.prepare('UPDATE schedules SET next_fire=NULL, enabled=0 WHERE id=?').run(sched.id);
-        this.deps.notify('auto_disabled', task.name, 'Schedule has no future occurrences.');
+        notify('auto_disabled', task.name, 'Schedule has no future occurrences.');
       } else {
         this.deps.db
           .prepare(
@@ -191,10 +191,19 @@ export class Scheduler {
           )
           .run(...(sched.kind === 'once' ? [sched.id] : [next, sched.id]));
       }
-    });
-    tx();
 
-    if (claimed && !late) {
+      if (shouldRun) return this.enqueue(task, sched, fireAt, now, late, notify);
+    });
+    const spec = tx();
+    if (spec) this.deps.enqueueRun(spec);
+    for (const notice of notices) this.deps.notify(...notice);
+  }
+
+  /** Runs inside the claim transaction. Only a runnable row wakes the pump. */
+  private enqueue(
+    task: TaskRow, sched: ScheduleRow, fireAt: number, now: number, late: boolean, notify: SchedulerDeps['notify'],
+  ): JobSpec | undefined {
+    if (!late) {
       // Quiet hours (ADR-030): defer into the task's local-time quiet window.
       const qh = readQuietHours(task.delivery_json);
       const tz = sched.tz;
@@ -203,7 +212,7 @@ export class Scheduler {
         this.deps.db
           .prepare(`UPDATE schedule_occurrences SET disposition='deferred' WHERE schedule_id=? AND occurrence_at=?`)
           .run(sched.id, fireAt);
-        this.deps.notify('missed', task.name, `Deferred past quiet hours — rescheduled to ${new Date(resumeAt).toLocaleString()}.`);
+        notify('missed', task.name, `Deferred past quiet hours — rescheduled to ${new Date(resumeAt).toLocaleString()}.`);
         // Repoint next_fire at the resume instant and deliberately DO NOT
         // pre-claim a ledger row there: the tick at resumeAt has to win its
         // own claim, or `if (!claimed) return` fires first and the schedule
@@ -225,7 +234,7 @@ export class Scheduler {
         this.deps.db
           .prepare(`UPDATE schedule_occurrences SET disposition='deferred' WHERE schedule_id=? AND occurrence_at=?`)
           .run(sched.id, fireAt);
-        this.deps.notify('missed', task.name, `Deferred into office hours — rescheduled to ${new Date(officeShift).toLocaleString()}.`);
+        notify('missed', task.name, `Deferred into office hours — rescheduled to ${new Date(officeShift).toLocaleString()}.`);
         // Repoint next_fire at the resume instant and deliberately DO NOT
         // pre-claim a ledger row there: the tick at officeShift has to win its
         // own INSERT OR IGNORE claim, or `if (!claimed) return` fires first and
@@ -234,15 +243,9 @@ export class Scheduler {
         this.deps.db.prepare('UPDATE schedules SET next_fire=? WHERE id=?').run(officeShift, sched.id);
         return;
       }
-      this.enqueue(task, sched, fireAt, now, false, 0);
-    } else if (claimed && late) {
-      // run-late within window: one catch-up run listing covered occurrences
-      this.enqueue(task, sched, fireAt, now, true, coveredCount);
     }
-  }
 
-  /** Overlap policy (S-8): skip-or-queue when the previous instance still runs. */
-  private enqueue(task: TaskRow, sched: ScheduleRow, occurrenceAt: number, now: number, ranLate: boolean, coveredCount: number): void {
+    // Overlap policy (S-8): skip-or-queue when the previous instance still runs.
     if (task.overlap_policy === 'skip') {
       const active = this.deps.db
         .prepare(
@@ -252,26 +255,22 @@ export class Scheduler {
       if (active.c > 0) {
         this.deps.db
           .prepare(`UPDATE schedule_occurrences SET disposition='skipped', run_id=NULL WHERE schedule_id=? AND occurrence_at=?`)
-          .run(sched.id, occurrenceAt);
-        this.deps.notify('missed', task.name, 'Skipped: previous run still executing (overlap policy=skip).');
+          .run(sched.id, fireAt);
+        notify('missed', task.name, 'Skipped: previous run still executing (overlap policy=skip).');
         return;
       }
     }
     const runId = newId();
-    const spec = buildJobSpec(runId, task, now, occurrenceAt, this.deps.db, this.deps.dataDir);
-    const insertRun = this.deps.db.transaction(() => {
-      this.insertRunRow(runId, task, sched, occurrenceAt, now, 'queued');
-      this.deps.db
-        .prepare(`UPDATE schedule_occurrences SET disposition='fired', run_id=? WHERE schedule_id=? AND occurrence_at=?`)
-        .run(runId, sched.id, occurrenceAt);
-    });
-    insertRun();
-    void ranLate;
-    void coveredCount; // report assembly reads coverage via schedule_occurrences
-    this.deps.enqueueRun(spec);
+    const spec = this.insertRunRow(runId, task, sched, fireAt, now, 'queued');
+    this.deps.db
+      .prepare(`UPDATE schedule_occurrences SET disposition='fired', run_id=? WHERE schedule_id=? AND occurrence_at=?`)
+      .run(runId, sched.id, fireAt);
+    return spec;
   }
 
-  private insertRunRow(runId: string, task: TaskRow, sched: ScheduleRow, occurrenceAt: number, now: number, state: string): void {
+  private insertRunRow(
+    runId: string, task: TaskRow, sched: ScheduleRow, occurrenceAt: number, now: number, state: 'queued' | 'awaiting_user',
+  ): JobSpec {
     const spec = buildJobSpec(runId, task, now, occurrenceAt, this.deps.db, this.deps.dataDir);
     this.deps.db
       .prepare(
@@ -283,6 +282,7 @@ export class Scheduler {
       .prepare('INSERT INTO events (at, run_id, kind, data_json) VALUES (?, ?, ?, ?)')
       .run(now, runId, 'state_changed', JSON.stringify({ to: state }));
     noteWorkerFallback(this.deps.db, runId, task, spec.workerId, now);
+    return spec;
   }
 }
 
