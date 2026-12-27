@@ -5,15 +5,10 @@ name: release
 # only when secrets are configured; otherwise the artifact is produced unsigned
 # (documented in docs/install.md).
 #
-# T1-2 — two architectures, one release, one free runner. `macos-13` (Intel) no
-# longer exists as a hosted runner: actions/runner-images lists macOS 14, 15
-# and 26, and every remaining x64 image (macos-15-intel, macos-14-large) is a
-# Larger Runner, which GitHub restricts to organisations on Team or Enterprise
-# Cloud. This is an individual account, so that tier is unreachable at any
-# price and the Intel DMG is CROSS-COMPILED from the free arm64 runner:
-# an official darwin-x64 Node tarball, better-sqlite3's x86_64 prebuild,
-# `tauri build --target x86_64-apple-darwin`, and Rosetta 2 (present on the
-# arm64 macOS images) to RUN the result during verification.
+# T1-2 — both DMGs use the standard macos-15 Apple Silicon runner.
+# The arm64 build is native. The Intel build uses an x64 Node tarball,
+# better-sqlite3's x86_64 prebuild and Tauri's x86_64-apple-darwin target.
+# Verification requires Rosetta 2 to run the bundled Intel Node and SQLite binding.
 
 on:
   push:
@@ -26,7 +21,7 @@ permissions:
 jobs:
   dmg:
     name: dmg (${{ matrix.dmg_arch }})
-    runs-on: macos-14 # Apple Silicon; the x64 leg cross-compiles from here
+    runs-on: macos-15 # Apple Silicon; the x64 leg cross-compiles from here
     # T1-1: hoisted to JOB level on purpose. A step's `if:` is evaluated before
     # that step's own `env:` block exists, so `if: env.APPLE_CERT_P12 != ''`
     # beside a step-level `env: APPLE_CERT_P12: ${{ secrets... }}` reads an
@@ -358,7 +353,7 @@ jobs:
     # in one job removes the race instead of narrowing it.
     needs: dmg
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Collect both DMGs
         uses: actions/download-artifact@v4

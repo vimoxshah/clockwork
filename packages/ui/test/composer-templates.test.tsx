@@ -51,6 +51,11 @@ function stubAndCapture(): { posted: () => Captured | null } {
       if (path === '/profiles') return json(PROFILES);
       if (path === '/providers') return json([]);
       if (path === '/byok') return json({ configs: [] });
+      if (path === '/schedule/preview' && init?.method === 'POST') {
+        const { tz } = JSON.parse(String(init.body)) as { tz: string };
+        const runs = [0, 1, 2, 3, 4].map((week) => new Date(2027, 0, 4 + week * 7, 9).getTime());
+        return json({ runs, tz, count: runs.length });
+      }
       if (path === '/tasks' && init?.method === 'POST') {
         body = JSON.parse(String(init.body)) as Captured;
         return new Response(JSON.stringify({ id: 'task-1' }), { status: 201, headers: { 'content-type': 'application/json' } });
@@ -165,6 +170,12 @@ describe('T4-7 composer templates — clicking a card fills the form, not just d
       .filter((b) => b.children.length === 0)
       .map((b) => b.textContent?.trim());
     expect(pressedDays).toEqual(['Mon']);
+
+    // Let the debounced preview finish in the recurring test, before the ASAP test replaces fetch.
+    await waitFor(
+      () => container.querySelectorAll('[data-testid="next-runs"] li').length === 5,
+      'the five upcoming runs for the recurring template',
+    );
 
     // And it survives to the real booking payload — the cadence a Radix
     // Select's locale-formatted label would be fragile to read directly.
