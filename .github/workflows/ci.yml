@@ -7,7 +7,7 @@ on:
 
 jobs:
   gauntlet:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +81,7 @@ jobs:
   # exited 0). timeout-minutes went 5 -> 8: two more real-browser scripts,
   # each sweeping every tab, don't fit the old 5-minute ceiling.
   smoke:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4

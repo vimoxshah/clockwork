@@ -39,6 +39,7 @@ function stubComposerFetch(): void {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   document.body.innerHTML = '';
 });
@@ -46,7 +47,9 @@ afterEach(() => {
 describe('ComposerView one-off schedule hint carries the same date as the button', () => {
   it('names the month and day in the "Fires …" hint, matching the "Run at" button', async () => {
     stubComposerFetch();
-    // Far-future date, same construction the bug report used (20 Dec, a Sunday).
+    // Keep the reported booking in the future so the composer won't replace it with its next slot.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 11, 1, 12));
     const target = new Date(2026, 11, 20, 14, 0, 0);
     const container = await renderComponent(
       <ComposerView onDone={() => {}} prefill={{ runAtLocal: target.toISOString() }} />,

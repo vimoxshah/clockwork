@@ -428,11 +428,11 @@ describe('permission bridge — chunked body with no Content-Length (memory-DoS 
     const res = await fetch(floorUrl, {
       method: 'POST',
       body: JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }),
-  }, OVERFLOW_TEST_TIMEOUT_MS);
+    });
     const json = await res.json();
     expect(res.status).toBe(200);
     expect(json).toEqual({ decision: 'deny', reason: 'no policy floor configured' });
-  });
+  }, OVERFLOW_TEST_TIMEOUT_MS);
 });
 
 describe('permission bridge — pending slot release on client disconnect', () => {
