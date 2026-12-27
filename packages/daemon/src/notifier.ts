@@ -67,7 +67,9 @@ export class Notifier {
     try {
       const file = this.deps.chimeFile ?? requireChime(this.deps.dataDir);
       const vol = Math.max(0.05, this.volumePct / 100);
-      spawn('/usr/bin/afplay', ['-v', String(vol), file], { stdio: 'ignore' });
+      const player = spawn('/usr/bin/afplay', ['-v', String(vol), file], { stdio: 'ignore' });
+      // A failed launch emits 'error' after spawn returns, outside this catch. Sound is best-effort (S-43).
+      player.on('error', () => {});
     } catch {}
   }
 }
