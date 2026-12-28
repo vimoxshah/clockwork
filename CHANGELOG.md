@@ -8,6 +8,22 @@ is a red build here, not a marketing choice.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] — 2026-12-28
+
+### Fixed
+
+- Recover scheduled bookings when the daemon is interrupted between claiming a
+  due booking and inserting its run. A process-kill regression exercises recovery
+  across restarts. This does not promise exactly-once external agent effects.
+- Keep the daemon alive when a completion chime fails to launch (including a
+  missing or non-executable audio player). The completed run and report remain
+  available; the chime is best-effort.
+
+### Maintenance
+
+- Move macOS CI and release builds to the macOS 15 hosted image. Repair test
+  fixtures so the real recurring-preview response and timezone checks run cleanly.
+
 ## [0.14.1] — 2026-09-29
 
 A pre-launch check of every 0.13 and 0.14 feature, run live against two
