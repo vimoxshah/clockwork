@@ -76,16 +76,24 @@ interface RunnerIO { onUsage; onPermissionRequest; onHeartbeat; onArtifact }
 
 ## Supervision & recovery
 
-- Kills verify identity (pgid + command match); group kills only (S-13/S-31).
+- Recovery kills a live process group only when `ps` still shows that run's
+  `runner-child`. Watchdog and cancel still group-kill the stored pgid
+  (S-13/S-31). Group kills only; never a bare pid.
 - Heartbeat watchdog (>60s gap ⇒ S-32) and wall-clock timeout watchdog per run.
 - Startup sweep: requeue transient rows that never spawned a child (S-30),
   reuse a leftover worktree from a crash during `preparing` only when it is a
-  clean unlocked leftover for that run, terminate orphans only after the
-  process still identifies as that run + assemble journal-based reports
-  (S-31/S-81, ADR-011 — re-adoption is out of scope), quarantine unknown
-  worktrees without deleting them (S-33). A runner child that fails to spawn
-  fails that run as `spawn_failed` with a report and does not take the daemon
-  down.
+  clean unlocked leftover for that run, and terminate a live process group
+  only when `ps` still shows that run's `runner-child` (preparing rows whose
+  child already spawned, and `running` / `waiting_approval` / `finalizing`
+  rows). A reused pid that now belongs to an unrelated process is not killed.
+  A leftover group whose runner-child has already exited is not killed. The
+  row is still marked `failed`/`orphaned` (S-31/S-81, ADR-011 — re-adoption
+  is out of scope). Recovery does not write `report_json` from the journal.
+  The sweep journals `orphan_terminated` and says the runner was terminated
+  only when that kill was actually sent. A genuine orphaned runner-child is still
+  group-killed. Unknown worktrees are quarantined without deleting them
+  (S-33). A runner child that fails to spawn fails that run as `spawn_failed`
+  with a report and does not take the daemon down.
 - Single-instance lockfile + port probe; loser exits cleanly (S-80).
 
 ## API surface

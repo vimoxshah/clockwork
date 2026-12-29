@@ -533,7 +533,7 @@ export async function main(argv: string[] = process.argv): Promise<number> {
 
   // startup sweep (S-14/S-30/S-31/S-81): same path as wake catch-up
   const recovery = runManager.recoverySweep();
-  if (recovery.orphanedTerminated > 0 || recovery.quarantinedWorktrees.length > 0) {
+  if (recovery.orphanedTerminated > 0) {
     journal.record('orphan_terminated', JSON.stringify(recovery));
   }
 

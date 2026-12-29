@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runGit, hasCommitsBeyondBase, diffStat, preflightRepo } from '@clockwork/runner';
+import { runGit, runGitInWorktree, hasCommitsBeyondBase, diffStat, preflightRepo } from '@clockwork/runner';
 import type { DiffFileStat } from '@clockwork/shared';
 
 const GITHUB_API = 'https://api.github.com';
@@ -147,7 +147,7 @@ export function collectPrContext(opts: {
   }
   let workDir: string | null = null;
   for (const dir of candidates) {
-    const v = runGit(['rev-parse', '--verify', `${branch}^{commit}`], dir);
+    const v = runGitInWorktree(['rev-parse', '--verify', `${branch}^{commit}`], dir);
     if (v.code === 0) {
       workDir = dir;
       break;
@@ -158,11 +158,11 @@ export function collectPrContext(opts: {
   }
   const safe = assertSafeBranch(branch);
   if (!safe.ok) return safe;
-  const baseSha = runGit(['rev-parse', '--verify', `${base}^{commit}`], workDir).out.trim();
+  const baseSha = runGitInWorktree(['rev-parse', '--verify', `${base}^{commit}`], workDir).out.trim();
   if (!baseSha) {
     return { ok: false, reason: 'repo_invalid', message: `Base branch '${base}' does not resolve to a commit.` };
   }
-  const count = runGit(['rev-list', '--count', `${baseSha}..${branch}`], workDir);
+  const count = runGitInWorktree(['rev-list', '--count', `${baseSha}..${branch}`], workDir);
   const commits = parseInt(count.out.trim() || '0', 10);
   if (count.code !== 0 || commits <= 0 || !hasCommitsBeyondBase(workDir, baseSha)) {
     return {
@@ -198,7 +198,7 @@ export function pushBranch(opts: { workDir: string; branch: string; pat: string;
   const remote = opts.remote ?? 'origin';
   const safe = assertSafeBranch(opts.branch);
   if (!safe.ok) return safe;
-  const urlR = runGit(['config', '--get', `remote.${remote}.url`], opts.workDir);
+  const urlR = runGitInWorktree(['config', '--get', `remote.${remote}.url`], opts.workDir);
   const url = urlR.out.trim();
   if (urlR.code !== 0 || !url) {
     return { ok: false, reason: 'no_remote', message: `Remote '${remote}' is not configured.` };
@@ -208,7 +208,7 @@ export function pushBranch(opts: { workDir: string; branch: string; pat: string;
     // PAT is not involved at all — push directly. This is also what makes the
     // full orchestration testable without network.
     if (/^(file:\/\/|\/)/.test(url)) {
-      const r = spawnSync('git', ['push', '--set-upstream', remote, `${opts.branch}:${opts.branch}`], {
+      const r = spawnSync('git', ['-c', 'core.hooksPath=/dev/null', 'push', '--set-upstream', remote, `${opts.branch}:${opts.branch}`], {
         cwd: opts.workDir,
         encoding: 'utf8',
         timeout: 120_000,
@@ -243,7 +243,7 @@ export function pushBranch(opts: { workDir: string; branch: string; pat: string;
     chmodSync(conf, 0o600); // writeFileSync mode is ignored when the file exists
     const r = spawnSync(
       'git',
-      ['-c', `include.path=${conf}`, 'push', '--set-upstream', remote, `${opts.branch}:${opts.branch}`],
+      ['-c', 'core.hooksPath=/dev/null', '-c', `include.path=${conf}`, 'push', '--set-upstream', remote, `${opts.branch}:${opts.branch}`],
       { cwd: opts.workDir, encoding: 'utf8', timeout: 120_000 },
     );
     const err = (r.stderr ?? '').toString();

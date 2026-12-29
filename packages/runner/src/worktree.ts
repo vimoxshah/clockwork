@@ -16,13 +16,19 @@ export interface WorktreeResult {
   stderr?: string;
 }
 
-export function runGit(args: string[], cwd?: string, timeoutMs = 30_000): { code: number; out: string; err: string } {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: timeoutMs });
+export function runGit(args: string[], cwd?: string, timeoutMs = 30_000, skipHooks = false): { code: number; out: string; err: string } {
+  const gitArgs = skipHooks ? ['-c', 'core.hooksPath=/dev/null', ...args] : args;
+  const r = spawnSync('git', gitArgs, { cwd, encoding: 'utf8', timeout: timeoutMs });
   return {
     code: r.status ?? -1,
     out: (r.stdout ?? '').toString(),
     err: (r.stderr ?? '').toString(),
   };
+}
+
+/** Git in a run worktree: hooks stay off even if the agent edited a tracked hook. */
+export function runGitInWorktree(args: string[], cwd: string, timeoutMs = 30_000): { code: number; out: string; err: string } {
+  return runGit(args, cwd, timeoutMs, true);
 }
 
 export function isGitRepo(repoPath: string): boolean {
@@ -67,8 +73,6 @@ export interface CreateWorktreeOpts {
   worktreePath: string;
   branch: string;
   baseBranch: string | null;
-  /** S-84: hooks disabled by default via per-worktree core.hooksPath override. */
-  hooksEnabled: boolean;
 }
 
 /**
@@ -82,17 +86,57 @@ export async function createWorktree(opts: CreateWorktreeOpts): Promise<Worktree
   // including a post-checkout hook that leaves a complete tree, must still
   // retry and then fail with worktree_error rather than silently succeed.
   const allowReuse = existsSync(opts.worktreePath);
+  const branchExisted = runGit(['rev-parse', '--verify', `refs/heads/${opts.branch}`], opts.repoPath).code === 0;
+  let lastFailure: WorktreeResult | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    // A same-call failed add often leaves the directory (and a registered
+    // worktree) behind. Clear that leftover so the S-38 retry can run
+    // `git worktree add` again and surface git's stderr, not a generic refusal.
+    if (attempt > 0 && !allowReuse) discardSameCallLeftover(opts, branchExisted);
     const result = createWorktreeOnce(opts, allowReuse);
     if (result.ok) return result;
-    // A refused leftover will still be there in 10s; retrying only delays S-38.
+    lastFailure = preferGitStderr(result, lastFailure);
+    // A refused crash-recovery leftover will still be refused in 10s. Waiting
+    // is for S-38's transient `git worktree add` failures (locked index,
+    // permissions), not for a leftover this call has already decided not to
+    // reuse or replace.
     if (existsSync(opts.worktreePath) && allowReuse) {
-      return { ...result, error: result.error ?? 'worktree_error' };
+      return { ...lastFailure, error: lastFailure.error ?? 'worktree_error' };
     }
     if (attempt === 0) await new Promise((r) => setTimeout(r, 10_000));
   }
+  if (!allowReuse) discardSameCallLeftover(opts, branchExisted);
   const last = createWorktreeOnce(opts, allowReuse);
-  return last.ok ? last : { ...last, error: last.error ?? 'worktree_error' };
+  if (last.ok) return last;
+  const failed = preferGitStderr(last, lastFailure);
+  return { ...failed, error: failed.error ?? 'worktree_error' };
+}
+
+function leftoverRefusalMessage(opts: CreateWorktreeOpts): string {
+  return `existing worktree at ${opts.worktreePath} is not a clean unlocked leftover for branch ${opts.branch}`;
+}
+
+function preferGitStderr(current: WorktreeResult, previous: WorktreeResult | null): WorktreeResult {
+  if (previous?.stderr && current.stderr?.startsWith('existing worktree at ')) {
+    return { ...current, stderr: previous.stderr };
+  }
+  return current;
+}
+
+/**
+ * Drop a worktree this createWorktree call created and then failed to finish.
+ * Crash-recovery leftovers are not discarded here: `--force` cannot remove a
+ * locked tree, and S-30 reuse already refused an unhealthy leftover.
+ */
+function discardSameCallLeftover(opts: CreateWorktreeOpts, branchExisted: boolean): void {
+  if (existsSync(opts.worktreePath)) {
+    runGit(['worktree', 'unlock', opts.worktreePath], opts.repoPath);
+    removeWorktree(opts.repoPath, opts.worktreePath);
+  }
+  // The failed add may have created the branch even though checkout failed.
+  // Drop it so the S-38 retry can run `git worktree add -b` again. Leave a
+  // branch that already existed before this call (crash-recovery reuse).
+  if (!branchExisted) runGit(['branch', '-D', opts.branch], opts.repoPath);
 }
 
 function samePath(a: string, b: string): boolean {
@@ -138,7 +182,7 @@ function parseWorktreeList(porcelain: string): ListedWorktree[] {
 }
 
 function gitPath(worktreePath: string, name: string): string | null {
-  const r = runGit(['rev-parse', '--git-path', name], worktreePath);
+  const r = runGitInWorktree(['rev-parse', '--git-path', name], worktreePath);
   if (r.code !== 0) return null;
   const p = r.out.trim();
   if (!p) return null;
@@ -146,7 +190,7 @@ function gitPath(worktreePath: string, name: string): string | null {
 }
 
 function leftoverStatusClean(worktreePath: string): boolean {
-  const status = runGit(['status', '--porcelain', '--untracked-files=all'], worktreePath);
+  const status = runGitInWorktree(['status', '--porcelain', '--untracked-files=all'], worktreePath);
   if (status.code !== 0) return false;
   for (const line of status.out.split('\n')) {
     if (!line.trim()) continue;
@@ -175,9 +219,9 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!entry || entry.locked || entry.prunable) return null;
   if (entry.branch && entry.branch !== branch) return null;
 
-  const inside = runGit(['rev-parse', '--is-inside-work-tree'], worktreePath);
+  const inside = runGitInWorktree(['rev-parse', '--is-inside-work-tree'], worktreePath);
   if (inside.code !== 0 || inside.out.trim() !== 'true') return null;
-  const head = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
+  const head = runGitInWorktree(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
   if (head.code !== 0 || head.out.trim() !== branch) return null;
 
   const indexPath = gitPath(worktreePath, 'index');
@@ -189,12 +233,7 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!inspected.exists || inspected.interruptedOp) return null;
   if (!leftoverStatusClean(worktreePath)) return null;
 
-  if (!opts.hooksEnabled) {
-    const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
-    mkdirSync(hookDir, { recursive: true });
-    runGit(['config', 'core.hooksPath', '.clockwork-hooks-empty'], worktreePath);
-  }
-  const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+  const sha = runGitInWorktree(['rev-parse', 'HEAD'], worktreePath);
   return {
     ok: true,
     worktreePath,
@@ -218,7 +257,7 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
         ok: false,
         basedOnLocalState: false,
         error: 'worktree_error',
-        stderr: `existing worktree at ${worktreePath} is not a clean unlocked leftover for branch ${branch}`,
+        stderr: leftoverRefusalMessage(opts),
       };
     }
 
@@ -246,23 +285,22 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
     // Clean any stale branch/worktree rows pointing at our paths.
     runGit(['worktree', 'prune'], repoPath);
 
+    const branchExisted = runGit(['rev-parse', '--verify', `refs/heads/${branch}`], repoPath).code === 0;
     const add = runGit(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoPath, 60_000);
     if (add.code !== 0) {
-      // Branch may already exist from a crashed prior attempt — reuse it.
+      // Fallback checkout is only valid when the branch already existed. If
+      // `-b` failed first, the fallback's "invalid reference" or "already
+      // exists" hides the error that actually explains the failure.
+      if (!branchExisted) {
+        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: add.err };
+      }
       const retry = runGit(['worktree', 'add', worktreePath, branch], repoPath, 60_000);
       if (retry.code !== 0) {
-        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: add.err || retry.err };
+        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: retry.err || add.err };
       }
     }
 
-    // S-84: disable repo-managed hooks inside Clockwork worktrees unless opted in.
-    if (!opts.hooksEnabled) {
-      const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
-      mkdirSync(hookDir, { recursive: true });
-      runGit(['config', 'core.hooksPath', '.clockwork-hooks-empty'], worktreePath);
-    }
-
-    const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+    const sha = runGitInWorktree(['rev-parse', 'HEAD'], worktreePath);
     return {
       ok: true,
       worktreePath,
@@ -278,7 +316,7 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
 /** Remove worktree; keep the branch (retention policy owns branches). */
 export function removeWorktree(repoPath: string, worktreePath: string): void {
   if (!existsSync(worktreePath)) return;
-  runGit(['worktree', 'remove', '--force', worktreePath], repoPath, 60_000);
+  runGit(['worktree', 'remove', '--force', worktreePath], repoPath, 60_000, true);
   rmSync(worktreePath, { recursive: true, force: true });
   runGit(['worktree', 'prune'], repoPath);
 }
@@ -305,7 +343,7 @@ export interface WorktreeState {
  */
 export function inspectWorktree(worktreePath: string): WorktreeState {
   if (!existsSync(worktreePath)) return { exists: false, dirty: false, interruptedOp: null };
-  const status = runGit(['status', '--porcelain', '--untracked-files=normal'], worktreePath);
+  const status = runGitInWorktree(['status', '--porcelain', '--untracked-files=normal'], worktreePath);
   const dirty = status.code === 0 && status.out.trim().length > 0;
   const markers: Array<[string, string]> = [
     ['rebase-merge', 'rebase'],
@@ -317,7 +355,7 @@ export function inspectWorktree(worktreePath: string): WorktreeState {
   ];
   let interruptedOp: string | null = null;
   for (const [marker, op] of markers) {
-    const r = runGit(['rev-parse', '--git-path', marker], worktreePath);
+    const r = runGitInWorktree(['rev-parse', '--git-path', marker], worktreePath);
     if (r.code !== 0) continue;
     const p = r.out.trim();
     if (p && existsSync(path.isAbsolute(p) ? p : path.join(worktreePath, p))) {
@@ -330,7 +368,7 @@ export function inspectWorktree(worktreePath: string): WorktreeState {
 
 /** Diffstat for the report (FR-15): name-only + numstat vs merge-base. */
 export function diffStat(worktreePath: string, baseSha: string): Array<{ path: string; additions: number; deletions: number; binary: boolean }> {
-  const r = runGit(['diff', '--numstat', baseSha], worktreePath);
+  const r = runGitInWorktree(['diff', '--numstat', baseSha], worktreePath);
   if (r.code !== 0) return [];
   return r.out
     .split('\n')
@@ -350,7 +388,7 @@ export function diffStat(worktreePath: string, baseSha: string): Array<{ path: s
 
 /** Did the agent commit anything? (S-39 / committedSomething in report) */
 export function hasCommitsBeyondBase(worktreePath: string, baseSha: string): boolean {
-  const r = runGit(['rev-list', '--count', `${baseSha}..HEAD`], worktreePath);
+  const r = runGitInWorktree(['rev-list', '--count', `${baseSha}..HEAD`], worktreePath);
   return r.code === 0 && parseInt(r.out.trim() || '0', 10) > 0;
 }
 

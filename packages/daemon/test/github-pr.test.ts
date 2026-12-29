@@ -6,7 +6,7 @@
  * The PAT never appears in any message — asserted, not assumed.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -181,6 +181,29 @@ describe('local git: collect + push', () => {
       git(repo, 'remote', 'set-url', 'origin', 'https://github.com/o/r.git');
       git(repo, 'checkout', 'main');
       git(repo, 'branch', '-D', 'cw/x');
+    }
+  });
+
+  it('a pre-push hook does not run for a Clockwork push', () => {
+    const bare = path.join(dir, 'bare-hooks.git');
+    execFileSync('git', ['init', '--bare', bare]);
+    git(repo, 'checkout', '-b', 'cw/hooks');
+    git(repo, '-c', 'user.email=t@t.test', '-c', 'user.name=t', 'commit', '--allow-empty', '-m', 'work');
+    const hooks = path.join(repo, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    const marker = path.join(dir, 'pre-push-ran');
+    writeFileSync(path.join(hooks, 'pre-push'), `#!/bin/sh\necho ran > '${marker}'\nexit 1\n`);
+    execFileSync('chmod', ['+x', path.join(hooks, 'pre-push')]);
+    git(repo, 'remote', 'add', 'local-hooks', bare);
+    try {
+      const r = pushBranch({ workDir: repo, branch: 'cw/hooks', pat: PAT, remote: 'local-hooks' });
+      expect(r).toEqual({ ok: true });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      git(repo, 'checkout', 'main');
+      git(repo, 'branch', '-D', 'cw/hooks');
+      git(repo, 'remote', 'remove', 'local-hooks');
+      rmSync(path.join(hooks, 'pre-push'), { force: true });
     }
   });
 

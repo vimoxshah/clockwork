@@ -12,6 +12,34 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Preflight and spawn-failure reports no longer copy a planned branch that
+  was never created, so `clockwork open` does not suggest checking out a
+  missing branch. Failure text is passed through `maskSecrets` and capped
+  before it is stored. Proof-of-work `redactPaths` also strips the repo path,
+  worktree path, and branch from the summary and failure text, including the
+  resolved path and the unresolved macOS `/var` or `/tmp` spelling.
+- A failed `git worktree add` that leaves a directory behind keeps git's
+  stderr on the S-38 retry instead of replacing it with a generic leftover
+  refusal. A crash-recovery leftover that is refused still fails immediately:
+  waiting 10s cannot make a locked, dirty, or mismatched leftover reusable.
+- Recovery of `running`, `waiting_approval`, and `finalizing` rows kills a
+  process group only when it still identifies as that run's `runner-child`.
+  A reused pid is left alone; a leftover group whose runner-child has already
+  exited is not killed; a genuine orphaned runner is still terminated. The
+  sweep journals `orphan_terminated` and tells the user the runner was
+  terminated only when that kill ran. Recovery marks the row orphaned and
+  does not write a journal-based `report_json`.
+- Disabling git hooks for a Clockwork run no longer writes `core.hooksPath`
+  or `extensions.worktreeConfig` into the user's repository. Run and daemon
+  git in the worktree set `core.hooksPath=/dev/null` (S-84), including
+  `git push`. Bare, submodule, and `core.worktree` layouts keep working.
+- Recovery reports an orphan as terminated only when the group kill was
+  sent. Startup journaling no longer records `orphan_terminated` when the
+  sweep only quarantined worktrees.
+- A failed `git worktree add -b` reports that command's stderr. The fallback
+  checkout runs only when the branch already existed, so a lock failure is
+  not replaced by `invalid reference` and a hook failure is not replaced by
+  `already exists`.
 - Recover a run interrupted during `preparing` after a successful
   `git worktree add`, but only reuse a leftover that is unlocked, indexed,
   and clean. A locked, dirty, mismatched, or in-progress leftover fails

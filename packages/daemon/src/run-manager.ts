@@ -129,6 +129,8 @@ interface RunRow {
 }
 
 const HEARTBEAT_GAP_MS = 60_000; // S-32
+/** Cap failRun text so a huge git/spawn dump cannot bloat report_json. */
+const FAIL_RUN_MESSAGE_MAX = 2_000;
 
 /**
  * T4-1 live tail: the coalescing window for `run.log`, per run.
@@ -328,7 +330,6 @@ export class RunManager {
           worktreePath: spec.worktreePath,
           branch: spec.branch,
           baseBranch: spec.baseBranch,
-          hooksEnabled: false, // ADR-013 default
         });
         if (!wt.ok || !wt.worktreePath) {
           this.failRun(row.id, 'worktree_error', wt.stderr ?? wt.error ?? 'worktree add failed', now);
@@ -1278,12 +1279,16 @@ export class RunManager {
   failRun(runId: string, reason: string, message: string, now: number): void {
     const r = this.getRun(runId);
     if (!r || ['completed','failed','cancelled','budget_exceeded','timed_out'].includes(r.state)) return;
-    this.deps.safetyJournal.record('preflight_failure', `${reason}: ${message}`, runId);
+    // Mask before the length cap: maskSecrets can grow a credential-shaped
+    // substring, and a raw git/spawn error can otherwise land in the report,
+    // the journal, and the notification.
+    const safeMessage = maskSecrets(message).slice(0, FAIL_RUN_MESSAGE_MAX);
+    this.deps.safetyJournal.record('preflight_failure', `${reason}: ${safeMessage}`, runId);
     this.deps.db
       .prepare('UPDATE runs SET state=?, state_changed_at=?, ended_at=?, outcome_reason=?, report_json=? WHERE id=?')
-      .run('failed', now, now, reason, JSON.stringify(this.preflightReport(r, reason, message, now)), runId);
+      .run('failed', now, now, reason, JSON.stringify(this.preflightReport(r, reason, safeMessage, now)), runId);
     this.recordEvent(now, runId, 'state_changed', { to: 'failed', reason });
-    this.deps.notify('run_failed', 'Clockwork run failed', `${reason}: ${message}`);
+    this.deps.notify('run_failed', 'Clockwork run failed', `${reason}: ${safeMessage}`);
     const spec = JSON.parse(r.jobspec_json) as JobSpec;
     this.releaseMutex(spec);
     this.deps.keepAwake?.release(runId);
@@ -1404,6 +1409,14 @@ export class RunManager {
     return runPsPids().some((line) => lineOwnsRun(line, r.pgid!, r.id));
   }
 
+  /** Live pgid that still belongs to this run, or a ps lookup if the stored pid was reused. */
+  private ownedLiveRunnerPgid(r: RunRow): number | null {
+    if (r.pgid && isGroupAlive(r.pgid) && this.runOwnsPgid(r)) return r.pgid;
+    const found = findRunnerPgidForRun(r.id);
+    if (found && isGroupAlive(found)) return found;
+    return null;
+  }
+
   private preflightReport(r: RunRow, reason: string, message: string, now: number): Record<string, unknown> {
     let spec: Partial<JobSpec> = {};
     try {
@@ -1421,7 +1434,9 @@ export class RunManager {
       state: 'failed',
       failureReason: reason,
       summary: `${reason}: ${message}`,
-      branch: spec.branch ?? r.branch,
+      // Only a branch this run actually created. spec.branch is the planned
+      // name and is present even when preflight failed or the task has no repo.
+      branch: r.branch,
       baseSha: null,
       committedSomething: false,
       sandboxed: null,
@@ -1436,8 +1451,8 @@ export class RunManager {
     };
   }
 
-  private killGroupIdentityVerified(r: RunRow): void {
-    if (!r.pgid) return;
+  private killGroupIdentityVerified(r: RunRow): boolean {
+    if (!r.pgid) return false;
     const pgid: number = r.pgid;
     try {
       // identity check: the pgid must still belong to our runner-child command line
@@ -1452,8 +1467,10 @@ export class RunManager {
       if (!ours) {
         this.deps.safetyJournal.record('orphan_terminated', `pgid=${pgid}`, r.id);
       }
+      return true;
     } catch {
       /* already dead */
+      return false;
     }
   }
 
@@ -1620,7 +1637,6 @@ export class RunManager {
 
     // S-31: running/waiting/finalizing rows, plus preparing rows whose child
     // already spawned — terminate orphans, journal-based reports
-    const startedIds = new Set(started.map((r) => r.id));
     const actives = [
       ...started,
       ...(this.deps.db
@@ -1628,23 +1644,24 @@ export class RunManager {
         .all() as unknown as RunRow[]),
     ];
     for (const r of actives) {
-      const alive = r.pgid ? isGroupAlive(r.pgid) : false;
-      if (alive) {
-        // Preparing-row recovery is new: only kill a group that still belongs
-        // to this run. A reused pid must not take down an unrelated process.
-        // The historical S-31 running-row path keeps its existing kill.
-        if (!startedIds.has(r.id) || this.runOwnsPgid(r)) {
-          this.killGroupIdentityVerified(r);
-          orphaned++;
-        }
+      // Kill only a live group that still identifies as this run's
+      // runner-child. A reused pid must not take down an unrelated process,
+      // including on the historical S-31 running/waiting/finalizing path.
+      const ownedPgid = this.ownedLiveRunnerPgid(r);
+      if (ownedPgid && this.killGroupIdentityVerified({ ...r, pgid: ownedPgid })) {
+        orphaned++;
+        this.deps.safetyJournal.record('orphan_terminated', `pgid=${ownedPgid}`, r.id);
+        this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; the runner was terminated (orphaned).');
+      } else {
+        // ps failed, the stored pid was reused, or the runner-child already
+        // exited. A leftover group whose runner-child is gone is not killed.
+        this.deps.safetyJournal.record('orphan_not_terminated', `pgid=${r.pgid ?? '?'}`, r.id);
+        this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; it was marked orphaned. No matching runner process was terminated.');
       }
-      // assemble truthful failed report from whatever we have
-      this.deps.safetyJournal.record('orphan_terminated', `pgid=${r.pgid ?? '?'}`, r.id);
       this.deps.db
         .prepare('UPDATE runs SET state=?, state_changed_at=?, ended_at=?, outcome_reason=? WHERE id=?')
         .run('failed', now, now, 'orphaned', r.id);
       this.recordEvent(now, r.id, 'state_changed', { to: 'failed', reason: 'orphaned' });
-      this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; it was terminated safely (orphaned). Report assembled from the on-disk journal.');
     }
 
     // S-33: orphan worktree reconciliation — quarantine list, NEVER auto-delete
@@ -1801,7 +1818,7 @@ function spawnSyncCapture(bin: string, args: string[]): string {
   return r.stdout ?? '';
 }/** SHA of the first commit on HEAD's history — diffstat baseline in fresh worktrees. */
 function initialShaOf(worktreePath: string): string | null {
-  const r = runGit(['rev-list', '--max-parents=0', 'HEAD'], worktreePath);
+  const r = runGit(['rev-list', '--max-parents=0', 'HEAD'], worktreePath, 30_000, true);
   const lines = r.out.trim().split('\n').filter(Boolean);
   return lines[lines.length - 1] ?? null;
 }

@@ -55,7 +55,7 @@ const HOSTILE_ENV: NodeJS.ProcessEnv = {
 describe('run environment allowlist', () => {
   it('drops every variable outside the allowlist', () => {
     const env = buildRunEnv({}, HOSTILE_ENV);
-    const leaked = Object.keys(env).filter((k) => !RUN_ENV_ALLOWLIST.includes(k as never));
+    const leaked = Object.keys(env).filter((k) => k !== 'GIT_CONFIG_PARAMETERS' && !RUN_ENV_ALLOWLIST.includes(k as never));
     expect(leaked, `these escaped the allowlist: ${leaked.join(', ')}`).toEqual([]);
   });
 
@@ -104,5 +104,13 @@ describe('run environment allowlist', () => {
     const env = buildRunEnv({ HERMES_NONINTERACTIVE: '1' }, HOSTILE_ENV);
     expect(env.HERMES_NONINTERACTIVE).toBe('1');
     expect(env.SSH_AUTH_SOCK).toBeUndefined();
+  });
+
+  it('disables git hooks with GIT_CONFIG_PARAMETERS and preserves an existing value', () => {
+    const env = buildRunEnv({}, HOSTILE_ENV);
+    expect(env.GIT_CONFIG_PARAMETERS).toBe(`'core.hooksPath=/dev/null'`);
+    const preserved = buildRunEnv({}, { ...HOSTILE_ENV, GIT_CONFIG_PARAMETERS: `'user.name=from-env'` });
+    expect(preserved.GIT_CONFIG_PARAMETERS).toBe(`'user.name=from-env' 'core.hooksPath=/dev/null'`);
+    expect(preserved.GIT_CONFIG_KEY_0).toBeUndefined();
   });
 });
