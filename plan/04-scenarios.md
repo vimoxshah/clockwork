@@ -42,7 +42,7 @@ Legend: **Required behavior** is normative — deviations need a DECISIONS entry
 
 | ID | Scenario | Required behavior |
 |---|---|---|
-| S-30 | **Daemon crashes** between `queued` and `preparing` | On restart: rows in transient states with stale `state_changed_at` are re-queued (idempotent — no worktree exists yet) |
+| S-30 | **Daemon crashes** between `queued` and `preparing`, or during `preparing` | On restart: `queued`/`preparing` rows with no spawned child are re-queued. A leftover worktree from `git worktree add` is reused, so the same run can finish. If the runner child already spawned, recovery follows S-31 (terminate, `failed`/`orphaned`) rather than starting a second run. A child that cannot be spawned fails that run (`spawn_failed`) and leaves the daemon alive. |
 | S-31 | Daemon crashes while runner `running` | Restart: for each `running` row, verify process identity via (pid, pgid, proc_started_at): alive → **terminate** (SIGTERM→KILL) — re-adoption is explicitly out of H1 scope (ADR-011); state `failed`, reason `orphaned`; report assembled from the runner's on-disk journal; worktree preserved; notification |
 | S-32 | Runner crashes (OOM, unhandled) mid-run | Daemon detects heartbeat gap (>60s) + child exit; `failed` with captured stderr tail in report |
 | S-33 | Crash left orphan worktrees/branches | Startup reconciliation: scan `~/.clockwork/worktrees` vs DB; unknown dirs → quarantine list in settings UI (never auto-delete unknown data) |

@@ -78,9 +78,11 @@ interface RunnerIO { onUsage; onPermissionRequest; onHeartbeat; onArtifact }
 
 - Kills verify identity (pgid + command match); group kills only (S-13/S-31).
 - Heartbeat watchdog (>60s gap ⇒ S-32) and wall-clock timeout watchdog per run.
-- Startup sweep: requeue transient rows (S-30), terminate orphans + assemble
-  journal-based reports (S-31/S-81, ADR-011 — re-adoption is out of scope),
-  quarantine unknown worktrees without deleting them (S-33).
+- Startup sweep: requeue transient rows that never spawned a child (S-30),
+  reuse a leftover worktree from a crash during `preparing`, terminate orphans
+  + assemble journal-based reports (S-31/S-81, ADR-011 — re-adoption is out of
+  scope), quarantine unknown worktrees without deleting them (S-33). A runner
+  child that fails to spawn fails that run and does not take the daemon down.
 - Single-instance lockfile + port probe; loser exits cleanly (S-80).
 
 ## API surface

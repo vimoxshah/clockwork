@@ -3,7 +3,7 @@
  * Worktree = accident isolation (NOT a security claim — ADR-012).
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 export interface WorktreeResult {
@@ -86,10 +86,59 @@ export async function createWorktree(opts: CreateWorktreeOpts): Promise<Worktree
   return last.ok ? last : { ...last, error: last.error ?? 'worktree_error' };
 }
 
+function samePath(a: string, b: string): boolean {
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return path.resolve(a) === path.resolve(b);
+  }
+}
+
+/**
+ * A crash after `git worktree add` leaves the directory and branch in place
+ * while the run is still `preparing`. Recovery re-enters createWorktree on
+ * that same path; treating a matching leftover as success is what makes the
+ * retry idempotent. A path that exists but is not this run's worktree is
+ * left alone and reported as an error by the add below.
+ */
+function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null {
+  const { repoPath, worktreePath, branch } = opts;
+  if (!existsSync(worktreePath)) return null;
+  const inside = runGit(['rev-parse', '--is-inside-work-tree'], worktreePath);
+  if (inside.code !== 0 || inside.out.trim() !== 'true') return null;
+  const head = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
+  if (head.code !== 0 || head.out.trim() !== branch) return null;
+
+  const listed = runGit(['worktree', 'list', '--porcelain'], repoPath);
+  if (listed.code !== 0) return null;
+  const registered = listed.out
+    .split('\n')
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length));
+  if (!registered.some((p) => samePath(p, worktreePath))) return null;
+
+  if (!opts.hooksEnabled) {
+    const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
+    mkdirSync(hookDir, { recursive: true });
+    runGit(['config', 'core.hooksPath', '.clockwork-hooks-empty'], worktreePath);
+  }
+  const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+  return {
+    ok: true,
+    worktreePath,
+    branch,
+    baseSha: sha.out.trim() || undefined,
+    basedOnLocalState: true,
+  };
+}
+
 function createWorktreeOnce(opts: CreateWorktreeOpts): WorktreeResult {
   const { repoPath, worktreePath, branch } = opts;
   try {
     mkdirSync(path.dirname(worktreePath), { recursive: true });
+
+    const reused = reuseExistingWorktree(opts);
+    if (reused) return reused;
 
     // Determine base commit. Fetch-first when remote configured (offline-tolerant, S-35).
     let baseRef = opts.baseBranch ?? '';

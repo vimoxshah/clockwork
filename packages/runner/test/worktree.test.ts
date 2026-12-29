@@ -116,6 +116,31 @@ describe('worktree lifecycle (ADR-006)', () => {
     expect(res.ok).toBe(true);
     removeWorktree(repoDir, wt!);
   });
+
+  it('reuses an existing worktree left by a crash after git worktree add', async () => {
+    const wt = path.join(repoDir + '-wt-reuse');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/reuse',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    expect(existsSync(wt)).toBe(true);
+
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/reuse',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(second.ok, second.stderr ?? second.error).toBe(true);
+    expect(second.worktreePath).toBe(wt);
+    expect(second.branch).toBe('clockwork/crash/reuse');
+    removeWorktree(repoDir, wt);
+  });
 });
 
 describe('scratch dirs (no-repo tasks)', () => {

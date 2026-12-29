@@ -393,8 +393,45 @@ export class RunManager {
       stdio: ['pipe', 'pipe', 'pipe'],
       env,
     });
-    const pgid = child.pid!;
+    // Node reports a failed spawn (ENOENT, EACCES, EAGAIN) as an 'error' event
+    // after spawn() returns. Without a listener that event is an uncaught
+    // exception and takes the daemon down with every other live run.
+    child.on('error', (err) => {
+      this.liveChildren.delete(runId);
+      const cur = this.getRun(runId);
+      if (!cur || ['completed', 'failed', 'cancelled', 'budget_exceeded', 'timed_out'].includes(cur.state)) return;
+      if (cur.state === 'preparing' || cur.state === 'queued') {
+        this.failRun(runId, 'spawn_failed', String(err), this.deps.clock.now());
+        return;
+      }
+      this.finalize(runId, {
+        state: 'failed',
+        failureReason: 'runner_crashed',
+        artifacts: [],
+        costUsd: cur.cost_usd,
+        turns: cur.turns,
+      }).catch((e) => this.onFinalizeError(runId, e));
+    });
+    // Successful spawn assigns pid before spawn() returns. A failed spawn
+    // leaves pid undefined and emits 'error' on the next tick. Tests that mock
+    // spawn() return a pid and never emit 'spawn', so waiting on that event
+    // would stall credential delivery and approval IPC.
+    if (child.pid == null) {
+      const spawned = await waitForChildSpawn(child);
+      if (!spawned.ok || child.pid == null) {
+        this.failRun(runId, 'spawn_failed', spawned.ok ? 'child process had no pid' : String(spawned.error), this.deps.clock.now());
+        return;
+      }
+    }
+    const pgid = child.pid;
     this.liveChildren.set(runId, child);
+
+    // Persist identity BEFORE marking running. A crash between spawn and this
+    // write used to leave a detached child with a preparing row that recovery
+    // treated as "no child yet", then started a second run beside the orphan.
+    this.deps.db
+      .prepare('UPDATE runs SET pid=?, pgid=?, proc_started_at=?, heartbeat_at=?, journal_path=?, started_at=? WHERE id=?')
+      .run(child.pid, pgid, now, now, path.join(runDir, 'stream.jsonl'), now, runId);
 
     // ADR-035: BYOK credential travels over stdin, never env. macOS exposes a
     // process's exec-time environment to any other same-user process via
@@ -415,8 +452,8 @@ export class RunManager {
     }
 
     this.deps.db
-      .prepare('UPDATE runs SET pid=?, pgid=?, proc_started_at=?, heartbeat_at=?, journal_path=?, started_at=?, state=? , state_changed_at=? WHERE id=?')
-      .run(child.pid, pgid, now, now, path.join(runDir, 'stream.jsonl'), now, 'running', now, runId);
+      .prepare('UPDATE runs SET state=?, state_changed_at=? WHERE id=?')
+      .run('running', now, runId);
     this.recordEvent(now, runId, 'state_changed', { to: 'running' });
     this.deps.broadcast({ type: 'run.state_changed', runId, state: 'running', at: now });
 
@@ -1246,6 +1283,7 @@ export class RunManager {
     this.deps.notify('run_failed', 'Clockwork run failed', `${reason}: ${message}`);
     const spec = JSON.parse(r.jobspec_json) as JobSpec;
     this.releaseMutex(spec);
+    this.deps.keepAwake?.release(runId);
     this.pump();
   }
 
@@ -1524,17 +1562,29 @@ export class RunManager {
       .all() as unknown as RunRow[];
     requeued = transient.length; // queued rows are simply re-pumped
 
-    // preparing rows without children: reset to queued (no worktree yet by construction)
+    // preparing rows: a leftover worktree is reused on the next start (S-30).
+    // A child that was already spawned is an orphan even if the running write
+    // never landed — requeueing that row would start a second run beside it.
     const prep = this.deps.db.prepare(`SELECT * FROM runs WHERE state='preparing'`).all() as unknown as RunRow[];
+    const started: RunRow[] = [];
     for (const r of prep) {
+      const pgid = r.pgid ?? findRunnerPgidForRun(r.id);
+      if (pgid || r.pid) {
+        started.push({ ...r, pgid: pgid ?? r.pgid });
+        continue;
+      }
       this.deps.db.prepare('UPDATE runs SET state=?, state_changed_at=? WHERE id=?').run('queued', now, r.id);
       requeued++;
     }
 
-    // S-31: running/waiting/finalizing rows — terminate orphans, journal-based reports
-    const actives = this.deps.db
-      .prepare(`SELECT * FROM runs WHERE state IN ('running','waiting_approval','finalizing')`)
-      .all() as unknown as RunRow[];
+    // S-31: running/waiting/finalizing rows, plus preparing rows whose child
+    // already spawned — terminate orphans, journal-based reports
+    const actives = [
+      ...started,
+      ...(this.deps.db
+        .prepare(`SELECT * FROM runs WHERE state IN ('running','waiting_approval','finalizing')`)
+        .all() as unknown as RunRow[]),
+    ];
     for (const r of actives) {
       const alive = r.pgid ? isGroupAlive(r.pgid) : false;
       if (alive) {
@@ -1644,6 +1694,36 @@ function isGroupAlive(pgid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** Resolve spawn success/failure. The 'error' listener also keeps ENOENT from crashing the daemon. */
+function waitForChildSpawn(child: ChildProcess): Promise<{ ok: true } | { ok: false; error: Error }> {
+  return new Promise((resolve) => {
+    const onSpawn = () => {
+      child.off('error', onError);
+      resolve({ ok: true });
+    };
+    const onError = (error: Error) => {
+      child.off('spawn', onSpawn);
+      resolve({ ok: false, error });
+    };
+    child.once('spawn', onSpawn);
+    child.once('error', onError);
+  });
+}
+
+/**
+ * Find a detached runner-child whose argv names this run, for the crash window
+ * after spawn and before pid/pgid were written.
+ */
+function findRunnerPgidForRun(runId: string): number | null {
+  const needle = `${path.sep}runs${path.sep}${runId}${path.sep}`;
+  for (const line of runPsPids()) {
+    if (!line.includes('runner-child') || !line.includes(needle)) continue;
+    const pgid = parseInt(line.trim().split(/\s+/)[0] ?? '', 10);
+    if (Number.isFinite(pgid) && pgid > 0) return pgid;
+  }
+  return null;
 }
 function spawnSyncCapture(bin: string, args: string[]): string {
   const r = spawnSync(bin, args, { encoding: 'utf8' });

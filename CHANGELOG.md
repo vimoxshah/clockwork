@@ -8,6 +8,17 @@ is a red build here, not a marketing choice.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Recover a run interrupted during `preparing` after its worktree was created,
+  instead of failing the restart with `worktree_error`.
+- If the daemon dies after the runner child spawned but before the row was
+  marked `running`, terminate that orphan and do not start a second run.
+- Keep the daemon alive when a runner child cannot be spawned; the run fails
+  as `spawn_failed`.
+
 ## [0.14.2] — 2026-12-28
 
 ### Fixed
