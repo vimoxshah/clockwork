@@ -65,13 +65,27 @@ interface ReportShape {
   taskName?: string;
 }
 
+function macosUnresolvedAlias(p: string): string | null {
+  if (p === '/private/var' || p.startsWith('/private/var/')) return `/var${p.slice('/private/var'.length)}`;
+  if (p === '/private/tmp' || p.startsWith('/private/tmp/')) return `/tmp${p.slice('/private/tmp'.length)}`;
+  return null;
+}
+
 function resolvedPathVariants(p: string): string[] {
   const out = [p];
+  let real = p;
   try {
-    const real = realpathSync(p);
-    if (real && real !== p) out.push(real);
+    const resolved = realpathSync(p);
+    if (resolved) real = resolved;
+    if (real !== p) out.push(real);
   } catch {
     /* path may already be gone */
+  }
+  // A known path may be stored resolved while a message still uses the
+  // unresolved /var or /tmp spelling, or the reverse.
+  for (const candidate of [p, real]) {
+    const unresolved = macosUnresolvedAlias(candidate);
+    if (unresolved && !out.includes(unresolved)) out.push(unresolved);
   }
   return out;
 }

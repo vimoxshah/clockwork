@@ -10,7 +10,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createMigrator, loadMigrationsFrom, type DB } from '../src/db.js';
@@ -257,13 +257,25 @@ describe('proofOfWorkHtml — redactPaths', () => {
     } catch {
       return;
     }
+    const resolved = realpathSync(real);
     const id = seedRun({
       jobspec: { repoPath: link },
-      report: { summary: `repo_preflight: Not a git repository: ${real}` },
+      report: { summary: `repo_preflight: Not a git repository: ${resolved}` },
     });
     const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
-    expect(html).not.toContain(real);
+    expect(html).not.toContain(resolved);
     expect(html).toContain('[redacted]');
+
+    const macResolved = '/private/var/folders/zz/cw-proof/secret-repo';
+    const macUnresolved = '/var/folders/zz/cw-proof/secret-repo';
+    const aliasId = seedRun({
+      id: 'run-macos-alias',
+      jobspec: { repoPath: macResolved },
+      report: { summary: `repo_preflight: Not a git repository: ${macUnresolved}` },
+    });
+    const aliasHtml = proofOfWorkHtml(db, aliasId, { redactPaths: true }) as string;
+    expect(aliasHtml).not.toContain(macUnresolved);
+    expect(aliasHtml).toContain('[redacted]');
   });
 
   it('redacts a repo path that was truncated by the failRun length cap', () => {

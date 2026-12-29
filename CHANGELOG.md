@@ -16,7 +16,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   was never created, so `clockwork open` does not suggest checking out a
   missing branch. Failure text is passed through `maskSecrets` and capped
   before it is stored. Proof-of-work `redactPaths` also strips the repo path,
-  worktree path, and branch from the summary and failure text.
+  worktree path, and branch from the summary and failure text, including the
+  resolved path and the unresolved macOS `/var` or `/tmp` spelling.
 - A failed `git worktree add` that leaves a directory behind keeps git's
   stderr on the S-38 retry instead of replacing it with a generic leftover
   refusal. A crash-recovery leftover that is refused still fails immediately:
