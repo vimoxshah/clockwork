@@ -77,12 +77,21 @@ export interface CreateWorktreeOpts {
  * One retry after 10s on failure (S-38).
  */
 export async function createWorktree(opts: CreateWorktreeOpts): Promise<WorktreeResult> {
+  // Reuse is only for a leftover that already existed before this call — the
+  // crash-recovery case. A failed `git worktree add` in this same call (S-38),
+  // including a post-checkout hook that leaves a complete tree, must still
+  // retry and then fail with worktree_error rather than silently succeed.
+  const allowReuse = existsSync(opts.worktreePath);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = createWorktreeOnce(opts);
+    const result = createWorktreeOnce(opts, allowReuse);
     if (result.ok) return result;
+    // A refused leftover will still be there in 10s; retrying only delays S-38.
+    if (existsSync(opts.worktreePath) && allowReuse) {
+      return { ...result, error: result.error ?? 'worktree_error' };
+    }
     if (attempt === 0) await new Promise((r) => setTimeout(r, 10_000));
   }
-  const last = createWorktreeOnce(opts);
+  const last = createWorktreeOnce(opts, allowReuse);
   return last.ok ? last : { ...last, error: last.error ?? 'worktree_error' };
 }
 
@@ -94,28 +103,91 @@ function samePath(a: string, b: string): boolean {
   }
 }
 
+interface ListedWorktree {
+  path: string;
+  branch: string | null;
+  locked: boolean;
+  prunable: boolean;
+}
+
+function parseWorktreeList(porcelain: string): ListedWorktree[] {
+  const entries: ListedWorktree[] = [];
+  let cur: ListedWorktree | null = null;
+  const flush = () => {
+    if (cur) entries.push(cur);
+    cur = null;
+  };
+  for (const line of porcelain.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      flush();
+      cur = { path: line.slice('worktree '.length), branch: null, locked: false, prunable: false };
+    } else if (!cur) {
+      continue;
+    } else if (line.startsWith('branch ')) {
+      cur.branch = line.slice('branch '.length).replace(/^refs\/heads\//, '');
+    } else if (line === 'locked' || line.startsWith('locked ')) {
+      cur.locked = true;
+    } else if (line === 'prunable' || line.startsWith('prunable ')) {
+      cur.prunable = true;
+    } else if (line === '') {
+      flush();
+    }
+  }
+  flush();
+  return entries;
+}
+
+function gitPath(worktreePath: string, name: string): string | null {
+  const r = runGit(['rev-parse', '--git-path', name], worktreePath);
+  if (r.code !== 0) return null;
+  const p = r.out.trim();
+  if (!p) return null;
+  return path.isAbsolute(p) ? p : path.join(worktreePath, p);
+}
+
+function leftoverStatusClean(worktreePath: string): boolean {
+  const status = runGit(['status', '--porcelain', '--untracked-files=all'], worktreePath);
+  if (status.code !== 0) return false;
+  for (const line of status.out.split('\n')) {
+    if (!line.trim()) continue;
+    const file = line.slice(3);
+    if (file === '.clockwork-hooks-empty' || file.startsWith('.clockwork-hooks-empty/')) continue;
+    return false;
+  }
+  return true;
+}
+
 /**
- * A crash after `git worktree add` leaves the directory and branch in place
- * while the run is still `preparing`. Recovery re-enters createWorktree on
- * that same path; treating a matching leftover as success is what makes the
- * retry idempotent. A path that exists but is not this run's worktree is
- * left alone and reported as an error by the add below.
+ * A crash after a successful `git worktree add` leaves a complete, unlocked
+ * worktree while the run is still `preparing`. Recovery may reuse only that
+ * healthy leftover. A `git worktree add` killed mid-checkout leaves a
+ * `locked initializing` tree, often without a finished index; that is not
+ * reusable. `--force` cannot remove a locked worktree, so an unhealthy
+ * leftover fails closed instead of being replaced here.
  */
 function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null {
   const { repoPath, worktreePath, branch } = opts;
   if (!existsSync(worktreePath)) return null;
+
+  const listed = runGit(['worktree', 'list', '--porcelain'], repoPath);
+  if (listed.code !== 0) return null;
+  const entry = parseWorktreeList(listed.out).find((e) => samePath(e.path, worktreePath));
+  if (!entry || entry.locked || entry.prunable) return null;
+  if (entry.branch && entry.branch !== branch) return null;
+
   const inside = runGit(['rev-parse', '--is-inside-work-tree'], worktreePath);
   if (inside.code !== 0 || inside.out.trim() !== 'true') return null;
   const head = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
   if (head.code !== 0 || head.out.trim() !== branch) return null;
 
-  const listed = runGit(['worktree', 'list', '--porcelain'], repoPath);
-  if (listed.code !== 0) return null;
-  const registered = listed.out
-    .split('\n')
-    .filter((line) => line.startsWith('worktree '))
-    .map((line) => line.slice('worktree '.length));
-  if (!registered.some((p) => samePath(p, worktreePath))) return null;
+  const indexPath = gitPath(worktreePath, 'index');
+  const indexLockPath = gitPath(worktreePath, 'index.lock');
+  if (!indexPath || !existsSync(indexPath)) return null;
+  if (indexLockPath && existsSync(indexLockPath)) return null;
+
+  const inspected = inspectWorktree(worktreePath);
+  if (!inspected.exists || inspected.interruptedOp) return null;
+  if (!leftoverStatusClean(worktreePath)) return null;
 
   if (!opts.hooksEnabled) {
     const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
@@ -132,13 +204,23 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   };
 }
 
-function createWorktreeOnce(opts: CreateWorktreeOpts): WorktreeResult {
+function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): WorktreeResult {
   const { repoPath, worktreePath, branch } = opts;
   try {
     mkdirSync(path.dirname(worktreePath), { recursive: true });
 
-    const reused = reuseExistingWorktree(opts);
-    if (reused) return reused;
+    if (existsSync(worktreePath)) {
+      if (allowReuse) {
+        const reused = reuseExistingWorktree(opts);
+        if (reused) return reused;
+      }
+      return {
+        ok: false,
+        basedOnLocalState: false,
+        error: 'worktree_error',
+        stderr: `existing worktree at ${worktreePath} is not a clean unlocked leftover for branch ${branch}`,
+      };
+    }
 
     // Determine base commit. Fetch-first when remote configured (offline-tolerant, S-35).
     let baseRef = opts.baseBranch ?? '';

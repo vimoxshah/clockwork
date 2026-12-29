@@ -40,6 +40,7 @@ export const FAILURE_REASONS = [
   'repo_invalid',
   'repo_preflight',
   'worktree_error',
+  'spawn_failed',
   'orphaned',
   'runner_crashed',
   'disk_full',

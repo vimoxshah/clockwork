@@ -141,6 +141,133 @@ describe('worktree lifecycle (ADR-006)', () => {
     expect(second.branch).toBe('clockwork/crash/reuse');
     removeWorktree(repoDir, wt);
   });
+
+  it('refuses to reuse a locked initializing leftover', async () => {
+    const wt = path.join(repoDir + '-wt-locked');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/locked',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    git(repoDir, 'worktree', 'lock', '--reason', 'initializing', wt);
+
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/locked',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    git(repoDir, 'worktree', 'unlock', wt);
+    removeWorktree(repoDir, wt);
+  });
+
+  it('refuses to reuse a dirty leftover worktree', async () => {
+    const wt = path.join(repoDir + '-wt-dirty');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/dirty',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    writeFileSync(path.join(wt, 'dirty.txt'), 'nope\n');
+
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/dirty',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    removeWorktree(repoDir, wt);
+  });
+
+  it('refuses to reuse a leftover worktree on a different branch', async () => {
+    const wt = path.join(repoDir + '-wt-mismatch');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/mismatch-a',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/mismatch-b',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    removeWorktree(repoDir, wt);
+  });
+
+  it('refuses to reuse a leftover worktree with an in-progress git operation', async () => {
+    const wt = path.join(repoDir + '-wt-merge');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/merge',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    const mergeHead = execFileSync('git', ['rev-parse', '--git-path', 'MERGE_HEAD'], { cwd: wt, encoding: 'utf8' }).trim();
+    writeFileSync(path.isAbsolute(mergeHead) ? mergeHead : path.join(wt, mergeHead), '0'.repeat(40) + '\n');
+
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/merge',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    removeWorktree(repoDir, wt);
+  });
+
+  it('S-38: a failing post-checkout hook is worktree_error, not a silent reuse', async () => {
+    // Earlier tests call createWorktree, which currently writes core.hooksPath
+    // into the shared repo config. Point hooks back at .githooks so this add
+    // actually runs post-checkout.
+    git(repoDir, 'config', 'core.hooksPath', '.githooks');
+    const hook = path.join(repoDir, '.githooks', 'post-checkout');
+    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    execFileSync('chmod', ['+x', hook]);
+    const wt = path.join(repoDir + '-wt-hook');
+    try {
+      const res = await createWorktree({
+        repoPath: repoDir,
+        worktreePath: wt,
+        branch: 'clockwork/crash/hook',
+        baseBranch: 'main',
+        hooksEnabled: false,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toBe('worktree_error');
+    } finally {
+      rmSync(hook, { force: true });
+      try {
+        git(repoDir, 'worktree', 'unlock', wt);
+      } catch {
+        /* not locked */
+      }
+      removeWorktree(repoDir, wt);
+    }
+  }, 30_000);
 });
 
 describe('scratch dirs (no-repo tasks)', () => {

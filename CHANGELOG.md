@@ -12,12 +12,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Recover a run interrupted during `preparing` after its worktree was created,
-  instead of failing the restart with `worktree_error`.
+- Recover a run interrupted during `preparing` after a successful
+  `git worktree add`, but only reuse a leftover that is unlocked, indexed,
+  and clean. A locked, dirty, mismatched, or in-progress leftover fails
+  closed as `worktree_error`. A failed add in the same start still follows
+  S-38.
 - If the daemon dies after the runner child spawned but before the row was
-  marked `running`, terminate that orphan and do not start a second run.
+  marked `running`, terminate that orphan only when the process still belongs
+  to the run, and do not start a second run.
 - Keep the daemon alive when a runner child cannot be spawned; the run fails
-  as `spawn_failed`.
+  as `spawn_failed` with a report.
 
 ## [0.14.2] — 2026-12-28
 
