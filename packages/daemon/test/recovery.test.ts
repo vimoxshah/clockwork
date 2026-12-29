@@ -134,21 +134,27 @@ describe('S-30: transient states re-queue idempotently', () => {
 });
 
 describe('S-31: orphaned runner terminated + failed/orphaned with notification', () => {
-  it('live foreign process in a running row is killed by group and row marked failed/orphaned', async () => {
+  it('live runner-child in a running row is killed by group and row marked failed/orphaned', async () => {
     db = openDatabase(path.join(dir, `s31-${Date.now()}`)).db;
     createMigrator(db, MIGRATIONS).migrate();
 
-    // spawn a real long-lived detached process to act as the "orphan"
-    const child = track(spawn('/bin/sleep', ['120'], { detached: true, stdio: 'ignore' }));
+    const dataDir = path.join(dir, 'data-s31');
+    const runId = `r-${Math.random().toString(36).slice(2, 10)}`;
+    const child = spawnRunOrphan(runId, dataDir);
     const pgid = child.pid!;
-    const runId = seedRunningRow(pgid);
+    const now = Date.now();
+    db.prepare(`INSERT INTO tasks (id, name, prompt, created_at, updated_at) VALUES ('task-x', 't', 'p', ?, ?)`).run(now, now);
+    db.prepare(
+      `INSERT INTO runs (id, task_id, jobspec_json, state, state_changed_at, pgid, pid, started_at)
+       VALUES (?, 'task-x', '{}', 'running', ?, ?, ?, ?)`,
+    ).run(runId, now, pgid, pgid, now);
 
     // simulate daemon death + restart: brand-new RunManager over same DB
     const notifications: string[] = [];
     const rm = new RunManager({
       db,
       clock: new FakeClock(Date.now()),
-      dataDir: path.join(dir, 'data-s31'),
+      dataDir,
       runnerChildModule: '/nonexistent.js',
       notify: (kind) => notifications.push(kind),
       broadcast: () => {},
@@ -163,6 +169,35 @@ describe('S-31: orphaned runner terminated + failed/orphaned with notification',
     expect(row.outcome_reason).toBe('orphaned');
     expect(res.orphanedTerminated).toBe(1);
     expect(notifications.length).toBeGreaterThan(0);
+  });
+
+  it('does not kill a reused pid that does not belong to the running run', async () => {
+    db = openDatabase(path.join(dir, `s31-reuse-${Date.now()}`)).db;
+    createMigrator(db, MIGRATIONS).migrate();
+
+    const stranger = track(spawn('/bin/sleep', ['120'], { detached: true, stdio: 'ignore' }));
+    const pgid = stranger.pid!;
+    const runId = seedRunningRow(pgid);
+
+    const rm = new RunManager({
+      db,
+      clock: new FakeClock(Date.now()),
+      dataDir: path.join(dir, 'data-s31-reuse'),
+      runnerChildModule: '/nonexistent.js',
+      notify: () => {},
+      broadcast: () => {},
+      safetyJournal: new SafetyJournal(path.join(dir, 'journal-s31-reuse.jsonl')),
+    });
+    const res = rm.recoverySweep();
+    await new Promise((r) => setTimeout(r, 100));
+    expect(groupAlive(pgid)).toBe(true);
+    const row = db.prepare('SELECT state, outcome_reason FROM runs WHERE id=?').get(runId) as {
+      state: string;
+      outcome_reason: string | null;
+    };
+    expect(row.state).toBe('failed');
+    expect(row.outcome_reason).toBe('orphaned');
+    expect(res.orphanedTerminated).toBe(0);
   });
 });
 
@@ -284,6 +319,24 @@ describe('S-30/S-31: crash after spawn while the row is still preparing', () => 
     const stub = path.join(dir, `hold-child-${runId}.mjs`);
     writeFileSync(stub, `setInterval(() => {}, 1000);\n`);
     const dataDir = path.join(dir, 'data-pid');
+    const pidWrites: Array<{ state: string; pid: number | null }> = [];
+    const runningWrites: Array<{ pid: number | null }> = [];
+    const origPrepare = db.prepare.bind(db);
+    (db as unknown as { prepare: typeof db.prepare }).prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      const origRun = stmt.run.bind(stmt);
+      stmt.run = ((...args: unknown[]) => {
+        if (sql.includes('UPDATE runs SET pid=')) {
+          pidWrites.push(origPrepare('SELECT state, pid FROM runs WHERE id=?').get(runId) as { state: string; pid: number | null });
+        }
+        if (sql.includes('UPDATE runs SET state=?') && args[0] === 'running') {
+          runningWrites.push(origPrepare('SELECT pid FROM runs WHERE id=?').get(runId) as { pid: number | null });
+        }
+        return origRun(...args);
+      }) as typeof stmt.run;
+      return stmt;
+    }) as typeof db.prepare;
+
     const rm = new RunManager({
       db,
       clock: new FakeClock(now),
@@ -294,16 +347,97 @@ describe('S-30/S-31: crash after spawn while the row is still preparing', () => 
       safetyJournal: new SafetyJournal(path.join(dir, 'journal-pid.jsonl')),
     });
     await rm.spawnChild(runId, spec as never, now);
-    const row = db.prepare('SELECT state, pid, pgid, proc_started_at FROM runs WHERE id=?').get(runId) as {
+    expect(pidWrites.length).toBeGreaterThan(0);
+    expect(pidWrites[0]?.state).toBe('preparing');
+    expect(pidWrites[0]?.pid).toBeNull();
+    expect(runningWrites.length).toBeGreaterThan(0);
+    expect(runningWrites[0]?.pid).toBeTruthy();
+    const row = origPrepare('SELECT state, pid, pgid, proc_started_at FROM runs WHERE id=?').get(runId) as {
       state: string;
       pid: number | null;
       pgid: number | null;
       proc_started_at: number | null;
     };
+    expect(row.state).toBe('running');
     expect(row.pid).toBeTruthy();
     expect(row.pgid).toBe(row.pid);
     expect(row.proc_started_at).toBe(now);
     if (row.pgid) track({ pid: row.pgid, kill: () => false } as ChildProcess);
+  });
+
+  it('a late child error after a successful spawn does not fail the run as spawn_failed', async () => {
+    db = openDatabase(path.join(dir, `late-err-${Date.now()}`)).db;
+    createMigrator(db, MIGRATIONS).migrate();
+    const now = Date.now();
+    const runId = `r-${Math.random().toString(36).slice(2, 10)}`;
+    const spec = {
+      ...repoSpec(runId, 'task-late'),
+      repoPath: null,
+      scratchPath: path.join(dir, 'scratch-late', runId),
+      worktreePath: path.join(dir, 'scratch-late', runId),
+    };
+    db.prepare(`INSERT INTO tasks (id, name, prompt, created_at, updated_at) VALUES ('task-late', 't', 'p', ?, ?)`).run(now, now);
+    db.prepare(
+      `INSERT INTO runs (id, task_id, jobspec_json, state, state_changed_at, scheduled_for) VALUES (?, 'task-late', ?, 'preparing', ?, ?)`,
+    ).run(runId, JSON.stringify(spec), now, now);
+    const stub = path.join(dir, `hold-child-late-${runId}.mjs`);
+    writeFileSync(stub, `setInterval(() => {}, 1000);\n`);
+    const rm = new RunManager({
+      db,
+      clock: new FakeClock(now),
+      dataDir: path.join(dir, 'data-late'),
+      runnerChildModule: stub,
+      notify: () => {},
+      broadcast: () => {},
+      safetyJournal: new SafetyJournal(path.join(dir, 'journal-late.jsonl')),
+    });
+    await rm.spawnChild(runId, spec as never, now);
+    const child = (rm as unknown as { liveChildren: Map<string, ChildProcess> }).liveChildren.get(runId);
+    expect(child?.pid).toBeTruthy();
+    child!.emit('error', new Error('late boom'));
+    const row = db.prepare('SELECT state, outcome_reason FROM runs WHERE id=?').get(runId) as {
+      state: string;
+      outcome_reason: string | null;
+    };
+    expect(row.state).toBe('running');
+    expect(row.outcome_reason).toBeNull();
+    if (child?.pid) track(child);
+  });
+
+  it('a synchronous spawn throw fails the run as spawn_failed and leaves the daemon alive', async () => {
+    db = openDatabase(path.join(dir, `sync-spawn-${Date.now()}`)).db;
+    createMigrator(db, MIGRATIONS).migrate();
+    const now = Date.now();
+    const runId = `r-${Math.random().toString(36).slice(2, 10)}`;
+    const spec = {
+      ...repoSpec(runId, 'task-sync'),
+      repoPath: null,
+      scratchPath: path.join(dir, 'scratch-sync', runId),
+      worktreePath: path.join(dir, 'scratch-sync', runId),
+    };
+    db.prepare(`INSERT INTO tasks (id, name, prompt, created_at, updated_at) VALUES ('task-sync', 't', 'p', ?, ?)`).run(now, now);
+    db.prepare(
+      `INSERT INTO runs (id, task_id, jobspec_json, state, state_changed_at, scheduled_for) VALUES (?, 'task-sync', ?, 'preparing', ?, ?)`,
+    ).run(runId, JSON.stringify(spec), now, now);
+    const rm = new RunManager({
+      db,
+      clock: new FakeClock(now),
+      dataDir: path.join(dir, 'data-sync'),
+      runnerChildModule: '/unused.js',
+      childCommandPrefix: [null as unknown as string],
+      notify: () => {},
+      broadcast: () => {},
+      safetyJournal: new SafetyJournal(path.join(dir, 'journal-sync.jsonl')),
+    });
+    await rm.spawnChild(runId, spec as never, now);
+    const row = db.prepare('SELECT state, outcome_reason, report_json FROM runs WHERE id=?').get(runId) as {
+      state: string;
+      outcome_reason: string | null;
+      report_json: string | null;
+    };
+    expect(row.state).toBe('failed');
+    expect(row.outcome_reason).toBe('spawn_failed');
+    expect(row.report_json).toContain('spawn_failed');
   });
 
   it('terminates a preparing orphan whose pid was stored by the early write', async () => {

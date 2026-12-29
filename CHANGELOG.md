@@ -12,6 +12,21 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Preflight and spawn-failure reports no longer copy a planned branch that
+  was never created, so `clockwork open` does not suggest checking out a
+  missing branch. Failure text is passed through `maskSecrets` and capped
+  before it is stored. Proof-of-work `redactPaths` also strips the repo path,
+  worktree path, and branch from the summary and failure text.
+- A failed `git worktree add` that leaves a directory behind keeps git's
+  stderr on the S-38 retry instead of replacing it with a generic leftover
+  refusal. A crash-recovery leftover that is refused still fails immediately:
+  waiting 10s cannot make a locked, dirty, or mismatched leftover reusable.
+- Recovery of `running`, `waiting_approval`, and `finalizing` rows kills a
+  process group only when it still identifies as that run's `runner-child`.
+  A reused pid is left alone; a genuine orphaned runner is still terminated.
+- Disabling git hooks in a Clockwork worktree no longer writes
+  `core.hooksPath` into the shared repository config. The worktree still
+  defaults to hooks off (S-84).
 - Recover a run interrupted during `preparing` after a successful
   `git worktree add`, but only reuse a leftover that is unlocked, indexed,
   and clean. A locked, dirty, mismatched, or in-progress leftover fails

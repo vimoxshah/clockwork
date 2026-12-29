@@ -65,6 +65,17 @@ interface ReportShape {
   taskName?: string;
 }
 
+/** Replace known repo/worktree/branch strings so redactPaths covers error text too. */
+function redactKnownPaths(text: string | null, paths: Array<string | null | undefined>): string | null {
+  if (text == null) return null;
+  let out = text;
+  const unique = [...new Set(paths.filter((p): p is string => typeof p === 'string' && p.length > 1))].sort(
+    (a, b) => b.length - a.length,
+  );
+  for (const p of unique) out = out.split(p).join('[redacted]');
+  return out;
+}
+
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, '&amp;')
@@ -197,6 +208,8 @@ export function proofOfWorkHtml(db: DB, runId: string, opts?: Partial<ProofOfWor
   const repoPath = o.redactPaths ? (repoPathRaw ? '[redacted]' : null) : repoPathRaw;
   const worktreePath = o.redactPaths ? (worktreePathRaw ? '[redacted]' : null) : worktreePathRaw;
   const branch = o.redactPaths ? (branchRaw ? '[redacted]' : null) : branchRaw;
+  const summaryForExport = o.redactPaths ? redactKnownPaths(summary, [repoPathRaw, worktreePathRaw, branchRaw]) : summary;
+  const failureForExport = o.redactPaths ? redactKnownPaths(failureReason, [repoPathRaw, worktreePathRaw, branchRaw]) : failureReason;
 
   const metaRows: Array<[string, string]> = [
     ['Run ID', safe(run.id)],
@@ -217,8 +230,8 @@ export function proofOfWorkHtml(db: DB, runId: string, opts?: Partial<ProofOfWor
 
   const metaHtml = metaRows.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${v}</td></tr>`).join('\n');
 
-  const failureHtml = failureReason
-    ? `<h2>Failure</h2>\n<div class="failure">${safe(failureReason)}</div>`
+  const failureHtml = failureForExport
+    ? `<h2>Failure</h2>\n<div class="failure">${safe(failureForExport)}</div>`
     : '';
 
   const diffHtml = diffStat.length
@@ -261,7 +274,7 @@ ${timeline.map((t) => `<li><span class="muted">${fmtMs(t.at ?? null)}</span> [${
 ${metaHtml}
 </table>
 <h2>Summary</h2>
-<div class="summary">${safe(summary ?? '(no summary — report not yet available)')}</div>
+<div class="summary">${safe(summaryForExport ?? '(no summary — report not yet available)')}</div>
 ${failureHtml}
 ${diffHtml}
 ${timelineHtml}

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -78,6 +78,13 @@ describe('worktree lifecycle (ADR-006)', () => {
     git(wt!, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'agent work');
     const hooksPath = execFileSync('git', ['config', '--get', 'core.hooksPath'], { cwd: wt!, encoding: 'utf8' }).trim();
     expect(hooksPath.length).toBeGreaterThan(0); // overridden away from repo's .githooks
+    expect(hooksPath).not.toBe('.githooks');
+    const sharedHooks = execFileSync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: repoDir, encoding: 'utf8' }).trim();
+    expect(sharedHooks).toBe('.githooks');
+    writeFileSync(path.join(repoDir, 'main-still-hooked.txt'), 'nope\n');
+    git(repoDir, 'add', 'main-still-hooked.txt');
+    expect(() => git(repoDir, 'commit', '-m', 'must still run repo hooks')).toThrow();
+    git(repoDir, 'reset', '--hard', 'HEAD');
     expect(hasCommitsBeyondBase(wt!, res.baseSha!)).toBe(true);
 
     const stat = diffStat(wt!, res.baseSha!);
@@ -167,6 +174,60 @@ describe('worktree lifecycle (ADR-006)', () => {
     removeWorktree(repoDir, wt);
   });
 
+  it('refuses a leftover with a missing index', async () => {
+    const wt = path.join(repoDir + '-wt-noindex');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/noindex',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    const indexPath = execFileSync('git', ['rev-parse', '--git-path', 'index'], { cwd: wt, encoding: 'utf8' }).trim();
+    unlinkSync(path.isAbsolute(indexPath) ? indexPath : path.join(wt, indexPath));
+
+    const started = Date.now();
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/noindex',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    removeWorktree(repoDir, wt);
+  });
+
+  it('refuses a leftover with index.lock present', async () => {
+    const wt = path.join(repoDir + '-wt-indexlock');
+    const first = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/indexlock',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(first.ok).toBe(true);
+    const lockPath = execFileSync('git', ['rev-parse', '--git-path', 'index.lock'], { cwd: wt, encoding: 'utf8' }).trim();
+    writeFileSync(path.isAbsolute(lockPath) ? lockPath : path.join(wt, lockPath), '');
+
+    const started = Date.now();
+    const second = await createWorktree({
+      repoPath: repoDir,
+      worktreePath: wt,
+      branch: 'clockwork/crash/indexlock',
+      baseBranch: 'main',
+      hooksEnabled: false,
+    });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(second.ok).toBe(false);
+    expect(second.error).toBe('worktree_error');
+    removeWorktree(repoDir, wt);
+  });
+
   it('refuses to reuse a dirty leftover worktree', async () => {
     const wt = path.join(repoDir + '-wt-dirty');
     const first = await createWorktree({
@@ -179,6 +240,7 @@ describe('worktree lifecycle (ADR-006)', () => {
     expect(first.ok).toBe(true);
     writeFileSync(path.join(wt, 'dirty.txt'), 'nope\n');
 
+    const started = Date.now();
     const second = await createWorktree({
       repoPath: repoDir,
       worktreePath: wt,
@@ -186,6 +248,8 @@ describe('worktree lifecycle (ADR-006)', () => {
       baseBranch: 'main',
       hooksEnabled: false,
     });
+    // A refused crash-recovery leftover is not an S-38 add failure; skip the 10s wait.
+    expect(Date.now() - started).toBeLessThan(5_000);
     expect(second.ok).toBe(false);
     expect(second.error).toBe('worktree_error');
     removeWorktree(repoDir, wt);
@@ -240,12 +304,8 @@ describe('worktree lifecycle (ADR-006)', () => {
   });
 
   it('S-38: a failing post-checkout hook is worktree_error, not a silent reuse', async () => {
-    // Earlier tests call createWorktree, which currently writes core.hooksPath
-    // into the shared repo config. Point hooks back at .githooks so this add
-    // actually runs post-checkout.
-    git(repoDir, 'config', 'core.hooksPath', '.githooks');
     const hook = path.join(repoDir, '.githooks', 'post-checkout');
-    writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+    writeFileSync(hook, '#!/bin/sh\necho clockwork-hook-failed >&2\nexit 1\n');
     execFileSync('chmod', ['+x', hook]);
     const wt = path.join(repoDir + '-wt-hook');
     try {
@@ -258,6 +318,8 @@ describe('worktree lifecycle (ADR-006)', () => {
       });
       expect(res.ok).toBe(false);
       expect(res.error).toBe('worktree_error');
+      expect(res.stderr ?? '').toMatch(/Preparing worktree|clockwork-hook-failed|already exists|hook/i);
+      expect(res.stderr ?? '').not.toContain('not a clean unlocked leftover');
     } finally {
       rmSync(hook, { force: true });
       try {

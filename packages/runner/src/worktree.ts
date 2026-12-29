@@ -82,17 +82,57 @@ export async function createWorktree(opts: CreateWorktreeOpts): Promise<Worktree
   // including a post-checkout hook that leaves a complete tree, must still
   // retry and then fail with worktree_error rather than silently succeed.
   const allowReuse = existsSync(opts.worktreePath);
+  const branchExisted = runGit(['rev-parse', '--verify', `refs/heads/${opts.branch}`], opts.repoPath).code === 0;
+  let lastFailure: WorktreeResult | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    // A same-call failed add often leaves the directory (and a registered
+    // worktree) behind. Clear that leftover so the S-38 retry can run
+    // `git worktree add` again and surface git's stderr, not a generic refusal.
+    if (attempt > 0 && !allowReuse) discardSameCallLeftover(opts, branchExisted);
     const result = createWorktreeOnce(opts, allowReuse);
     if (result.ok) return result;
-    // A refused leftover will still be there in 10s; retrying only delays S-38.
+    lastFailure = preferGitStderr(result, lastFailure);
+    // A refused crash-recovery leftover will still be refused in 10s. Waiting
+    // is for S-38's transient `git worktree add` failures (locked index,
+    // permissions), not for a leftover this call has already decided not to
+    // reuse or replace.
     if (existsSync(opts.worktreePath) && allowReuse) {
-      return { ...result, error: result.error ?? 'worktree_error' };
+      return { ...lastFailure, error: lastFailure.error ?? 'worktree_error' };
     }
     if (attempt === 0) await new Promise((r) => setTimeout(r, 10_000));
   }
+  if (!allowReuse) discardSameCallLeftover(opts, branchExisted);
   const last = createWorktreeOnce(opts, allowReuse);
-  return last.ok ? last : { ...last, error: last.error ?? 'worktree_error' };
+  if (last.ok) return last;
+  const failed = preferGitStderr(last, lastFailure);
+  return { ...failed, error: failed.error ?? 'worktree_error' };
+}
+
+function leftoverRefusalMessage(opts: CreateWorktreeOpts): string {
+  return `existing worktree at ${opts.worktreePath} is not a clean unlocked leftover for branch ${opts.branch}`;
+}
+
+function preferGitStderr(current: WorktreeResult, previous: WorktreeResult | null): WorktreeResult {
+  if (previous?.stderr && current.stderr?.startsWith('existing worktree at ')) {
+    return { ...current, stderr: previous.stderr };
+  }
+  return current;
+}
+
+/**
+ * Drop a worktree this createWorktree call created and then failed to finish.
+ * Crash-recovery leftovers are not discarded here: `--force` cannot remove a
+ * locked tree, and S-30 reuse already refused an unhealthy leftover.
+ */
+function discardSameCallLeftover(opts: CreateWorktreeOpts, branchExisted: boolean): void {
+  if (existsSync(opts.worktreePath)) {
+    runGit(['worktree', 'unlock', opts.worktreePath], opts.repoPath);
+    removeWorktree(opts.repoPath, opts.worktreePath);
+  }
+  // The failed add may have created the branch even though checkout failed.
+  // Drop it so the S-38 retry can run `git worktree add -b` again. Leave a
+  // branch that already existed before this call (crash-recovery reuse).
+  if (!branchExisted) runGit(['branch', '-D', opts.branch], opts.repoPath);
 }
 
 function samePath(a: string, b: string): boolean {
@@ -189,11 +229,7 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!inspected.exists || inspected.interruptedOp) return null;
   if (!leftoverStatusClean(worktreePath)) return null;
 
-  if (!opts.hooksEnabled) {
-    const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
-    mkdirSync(hookDir, { recursive: true });
-    runGit(['config', 'core.hooksPath', '.clockwork-hooks-empty'], worktreePath);
-  }
+  if (!opts.hooksEnabled) disableWorktreeHooks(opts.repoPath, worktreePath);
   const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
   return {
     ok: true,
@@ -218,7 +254,7 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
         ok: false,
         basedOnLocalState: false,
         error: 'worktree_error',
-        stderr: `existing worktree at ${worktreePath} is not a clean unlocked leftover for branch ${branch}`,
+        stderr: leftoverRefusalMessage(opts),
       };
     }
 
@@ -251,16 +287,12 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
       // Branch may already exist from a crashed prior attempt — reuse it.
       const retry = runGit(['worktree', 'add', worktreePath, branch], repoPath, 60_000);
       if (retry.code !== 0) {
-        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: add.err || retry.err };
+        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: retry.err || add.err };
       }
     }
 
     // S-84: disable repo-managed hooks inside Clockwork worktrees unless opted in.
-    if (!opts.hooksEnabled) {
-      const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
-      mkdirSync(hookDir, { recursive: true });
-      runGit(['config', 'core.hooksPath', '.clockwork-hooks-empty'], worktreePath);
-    }
+    if (!opts.hooksEnabled) disableWorktreeHooks(repoPath, worktreePath);
 
     const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
     return {
@@ -273,6 +305,22 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
   } catch (e) {
     return { ok: false, basedOnLocalState: false, error: 'worktree_error', stderr: String(e) };
   }
+}
+
+/**
+ * S-84: point this worktree at an empty hooks dir without writing
+ * `core.hooksPath` into the shared repository config. Git only honours
+ * per-worktree config after `extensions.worktreeConfig` is enabled; that
+ * flag is the one shared write required for the override to stay local.
+ */
+function disableWorktreeHooks(repoPath: string, worktreePath: string): void {
+  const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
+  mkdirSync(hookDir, { recursive: true });
+  const ext = runGit(['config', '--get', 'extensions.worktreeConfig'], repoPath);
+  if (ext.out.trim() !== 'true') {
+    runGit(['config', 'extensions.worktreeConfig', 'true'], repoPath);
+  }
+  runGit(['config', '--worktree', 'core.hooksPath', hookDir], worktreePath);
 }
 
 /** Remove worktree; keep the branch (retention policy owns branches). */

@@ -221,6 +221,22 @@ describe('proofOfWorkHtml — redactPaths', () => {
     expect(html).not.toContain('clockwork/run-1');
     expect(html.match(/\[redacted\]/g)?.length).toBe(3);
   });
+
+  it('strips a repo path that appears in the summary and failure text when redactPaths is set', () => {
+    const repo = '/Users/alice/secret-repo';
+    const id = seedRun({
+      jobspec: { repoPath: repo },
+      worktreePath: '/Users/alice/.clockwork/worktrees/x/run-1',
+      branch: 'clockwork/run-1',
+      report: {
+        summary: `repo_preflight: Not a git repository: ${repo}`,
+        failureReason: `repo_invalid: ${repo}`,
+      },
+    });
+    const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
+    expect(html).not.toContain(repo);
+    expect(html).toContain('[redacted]');
+  });
 });
 
 describe('proofOfWorkHtml — includeDiffStat', () => {

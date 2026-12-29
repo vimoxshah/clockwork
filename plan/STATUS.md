@@ -161,9 +161,9 @@ should re-run rather than argue with them.
 | Daemon scheduler fixtures | 18 | `packages/daemon/test/scheduler.test.ts` |
 | API contracts | 33 | `packages/daemon/test/api.test.ts` |
 | Full-loop child-process integration | 4 | `packages/daemon/test/full-loop.test.ts` |
-| Recovery (real orphan kills) | 3 | `packages/daemon/test/recovery.test.ts` |
+| Recovery (real orphan kills) | 12 | `packages/daemon/test/recovery.test.ts` |
 | Templates/chains | 9 | `packages/daemon/test/templates-chains.test.ts` |
-| Agent Workforce F1–F12 (feature modules) | 332 | `packages/daemon/test/{plan-execute,handoff,office-hours,sentinel,repo-jobs,acceptance,autonomy-policy,self-healing,proposed-events,timesheets,performance,proof-of-work}.test.ts` |
+| Agent Workforce F1–F12 (feature modules) | 333 | `packages/daemon/test/{plan-execute,handoff,office-hours,sentinel,repo-jobs,acceptance,autonomy-policy,self-healing,proposed-events,timesheets,performance,proof-of-work}.test.ts` |
 | Agent Workforce foundation + API contracts | 105 | `packages/daemon/test/workforce-foundation.test.ts` (16), `packages/daemon/test/workforce-api.test.ts` (89) |
 | Performance benches (T-113 / T-307 / S-9, and the S-64 fold) | 22 | `packages/daemon/test/workforce-bench.test.ts` (16), `packages/daemon/test/calendar-aggregate-bench.test.ts` (6) |
 | RRULE anchor equivalence + COUNT ceiling (the T-307 root cause) | 33 | `packages/daemon/test/recurrence-anchor.test.ts` (30), `packages/daemon/test/rrule-count-ceiling.test.ts` (3) |
@@ -173,7 +173,7 @@ should re-run rather than argue with them.
 | Keep-awake wiring guard | 7 | `packages/daemon/test/keep-awake-wiring.test.ts` |
 | Other daemon suites (31 files) | 228 | analytics, approval-notify, calendar-aggregate, chains, credential-channel, entitlements, event-prompts, feature-honesty, gates, health-version, hooks-rawbody, ics, ics-import, ics-ssrf, install-instructions, landing-honesty, loopback-bind, next-fire-honesty, pause, policy-engine, profile-api-patch, profile-repo-patch, proposed-events-producer, quiet-hours, recurrence, retention-sweep, save-time-recurrence, single-instance, task-repo-patch, telegram-approvals, triggers |
 | UI component tests (22 files) | 280 | `packages/ui/test/*` |
-| **Total automated (measured 2026-09-07, `rtk proxy pnpm test`)** | **1389 passed, 0 failed, across 100 files** | full run: daemon + runner + shared + ui workspaces (`packages/shared` ships no test file of its own) |
+| **Total automated (measured 2026-09-07, `rtk proxy pnpm test`)** | **1399 passed, 0 failed, across 100 files** | full run: daemon + runner + shared + ui workspaces (`packages/shared` ships no test file of its own) |
 
 **The bench still does not assert its latency bounds in this run, and the
 margin is not the reason.** Every wall-clock bound in
