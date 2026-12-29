@@ -90,7 +90,10 @@ function redactKnownPaths(text: unknown, paths: Array<string | null | undefined>
     const minPrefix = Math.min(p.length - 1, Math.max(12, Math.floor(p.length * 0.6)));
     for (let n = p.length - 1; n >= minPrefix; n--) {
       const prefix = p.slice(0, n);
-      if (out.includes(prefix)) out = out.split(prefix).join('[redacted]');
+      if (out.endsWith(prefix)) {
+        out = `${out.slice(0, -prefix.length)}[redacted]`;
+        break;
+      }
     }
   }
   return out;

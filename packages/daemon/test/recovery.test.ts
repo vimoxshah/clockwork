@@ -287,7 +287,6 @@ describe('S-30: crash during preparing after worktree add', () => {
       worktreePath: spec.worktreePath,
       branch: spec.branch,
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(wt.ok).toBe(true);
     db.prepare('UPDATE runs SET worktree_path=?, branch=? WHERE id=?').run(wt.worktreePath, wt.branch, runId);

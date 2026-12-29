@@ -38,6 +38,12 @@ describe('runner env wiring', () => {
     expect(offenders, `runners not using the shared allowlist: ${offenders.join(', ')}`).toEqual([]);
   });
 
+  it('every live runner receives the hook-disabling env from buildRunEnv()', () => {
+    const live = [...RUNNERS, 'api-agent-runner.ts'];
+    const offenders = live.filter((f) => !/buildRunEnv\(/.test(read(f)));
+    expect(offenders, `runners that would miss GIT_CONFIG_PARAMETERS: ${offenders.join(', ')}`).toEqual([]);
+  });
+
   it('never spreads process.env into a spawned child', () => {
     // The single change that would break the published claim outright.
     const offenders = RUNNERS.filter((f) => /\.\.\.process\.env/.test(read(f)));

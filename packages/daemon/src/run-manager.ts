@@ -330,7 +330,6 @@ export class RunManager {
           worktreePath: spec.worktreePath,
           branch: spec.branch,
           baseBranch: spec.baseBranch,
-          hooksEnabled: false, // ADR-013 default
         });
         if (!wt.ok || !wt.worktreePath) {
           this.failRun(row.id, 'worktree_error', wt.stderr ?? wt.error ?? 'worktree add failed', now);
@@ -1452,8 +1451,8 @@ export class RunManager {
     };
   }
 
-  private killGroupIdentityVerified(r: RunRow): void {
-    if (!r.pgid) return;
+  private killGroupIdentityVerified(r: RunRow): boolean {
+    if (!r.pgid) return false;
     const pgid: number = r.pgid;
     try {
       // identity check: the pgid must still belong to our runner-child command line
@@ -1468,8 +1467,10 @@ export class RunManager {
       if (!ours) {
         this.deps.safetyJournal.record('orphan_terminated', `pgid=${pgid}`, r.id);
       }
+      return true;
     } catch {
       /* already dead */
+      return false;
     }
   }
 
@@ -1647,8 +1648,7 @@ export class RunManager {
       // runner-child. A reused pid must not take down an unrelated process,
       // including on the historical S-31 running/waiting/finalizing path.
       const ownedPgid = this.ownedLiveRunnerPgid(r);
-      if (ownedPgid) {
-        this.killGroupIdentityVerified({ ...r, pgid: ownedPgid });
+      if (ownedPgid && this.killGroupIdentityVerified({ ...r, pgid: ownedPgid })) {
         orphaned++;
         this.deps.safetyJournal.record('orphan_terminated', `pgid=${ownedPgid}`, r.id);
         this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; the runner was terminated (orphaned).');
@@ -1818,7 +1818,7 @@ function spawnSyncCapture(bin: string, args: string[]): string {
   return r.stdout ?? '';
 }/** SHA of the first commit on HEAD's history — diffstat baseline in fresh worktrees. */
 function initialShaOf(worktreePath: string): string | null {
-  const r = runGit(['rev-list', '--max-parents=0', 'HEAD'], worktreePath);
+  const r = runGit(['rev-list', '--max-parents=0', 'HEAD'], worktreePath, 30_000, true);
   const lines = r.out.trim().split('\n').filter(Boolean);
   return lines[lines.length - 1] ?? null;
 }

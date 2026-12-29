@@ -1,14 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync, unlinkSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { buildRunEnv } from '../src/run-env.js';
 import {
   createWorktree,
   diffStat,
   ensureScratchDir,
   hasCommitsBeyondBase,
-  hooksDisabledGitEnv,
   preflightRepo,
   pruneBranch,
   removeWorktree,
@@ -70,7 +70,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/task/abc',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok).toBe(true);
     expect(existsSync(path.join(wt!, 'README.md'))).toBe(true);
@@ -82,7 +81,7 @@ describe('worktree lifecycle (ADR-006)', () => {
     execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-m', 'agent work'], {
       cwd: wt!,
       encoding: 'utf8',
-      env: { ...process.env, ...hooksDisabledGitEnv(wt!) },
+      env: { ...process.env, ...buildRunEnv() },
     });
     const sharedHooks = execFileSync('git', ['config', '--local', '--get', 'core.hooksPath'], { cwd: repoDir, encoding: 'utf8' }).trim();
     expect(sharedHooks).toBe(path.join(repoDir, '.githooks'));
@@ -104,7 +103,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/task/empty',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok).toBe(true);
     expect(hasCommitsBeyondBase(wt!, res.baseSha!)).toBe(false); // nothing committed
@@ -124,7 +122,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/r1',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok).toBe(true);
     removeWorktree(repoDir, wt!);
@@ -137,7 +134,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/reuse',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     expect(existsSync(wt)).toBe(true);
@@ -147,7 +143,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/reuse',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(second.ok, second.stderr ?? second.error).toBe(true);
     expect(second.worktreePath).toBe(wt);
@@ -162,7 +157,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/locked',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     git(repoDir, 'worktree', 'lock', '--reason', 'initializing', wt);
@@ -172,7 +166,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/locked',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(second.ok).toBe(false);
     expect(second.error).toBe('worktree_error');
@@ -194,7 +187,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/noindex',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     const indexPath = execFileSync('git', ['rev-parse', '--git-path', 'index'], { cwd: wt, encoding: 'utf8' }).trim();
@@ -207,7 +199,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/noindex',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(second.ok).toBe(false);
@@ -224,7 +215,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/indexlock',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     const lockPath = execFileSync('git', ['rev-parse', '--git-path', 'index.lock'], { cwd: wt, encoding: 'utf8' }).trim();
@@ -236,7 +226,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/indexlock',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(Date.now() - started).toBeLessThan(5_000);
     expect(second.ok).toBe(false);
@@ -251,7 +240,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/dirty',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     writeFileSync(path.join(wt, 'dirty.txt'), 'nope\n');
@@ -262,7 +250,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/dirty',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     // A refused crash-recovery leftover is not an S-38 add failure; skip the 10s wait.
     expect(Date.now() - started).toBeLessThan(5_000);
@@ -278,7 +265,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/mismatch-a',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
 
@@ -287,7 +273,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/mismatch-b',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(second.ok).toBe(false);
     expect(second.error).toBe('worktree_error');
@@ -301,7 +286,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/merge',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(first.ok).toBe(true);
     const mergeHead = execFileSync('git', ['rev-parse', '--git-path', 'MERGE_HEAD'], { cwd: wt, encoding: 'utf8' }).trim();
@@ -312,7 +296,6 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/crash/merge',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(second.ok).toBe(false);
     expect(second.error).toBe('worktree_error');
@@ -330,7 +313,6 @@ describe('worktree lifecycle (ADR-006)', () => {
         worktreePath: wt,
         branch: 'clockwork/crash/hook',
         baseBranch: 'main',
-        hooksEnabled: false,
       });
       expect(res.ok).toBe(false);
       expect(res.error).toBe('worktree_error');
@@ -361,7 +343,6 @@ describe('worktree lifecycle (ADR-006)', () => {
         worktreePath: wt,
         branch,
         baseBranch: 'main',
-        hooksEnabled: false,
       });
       expect(res.ok).toBe(false);
       expect(res.error).toBe('worktree_error');
@@ -383,11 +364,10 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/bare/run',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok, res.stderr ?? res.error).toBe(true);
     expect(execFileSync('git', ['status', '--porcelain'], { cwd: wt, encoding: 'utf8' })).toBeDefined();
-    expect(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: wt, encoding: 'utf8' }).trim()).toBe(wt);
+    expect(realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: wt, encoding: 'utf8' }).trim())).toBe(realpathSync(wt));
     removeWorktree(bare, wt);
     rmSync(bare, { recursive: true, force: true });
   });
@@ -408,10 +388,9 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/corewt/run',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok, res.stderr ?? res.error).toBe(true);
-    expect(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: wt, encoding: 'utf8' }).trim()).toBe(wt);
+    expect(realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: wt, encoding: 'utf8' }).trim())).toBe(realpathSync(wt));
     expect(existsSync(path.join(wt, 'README.md'))).toBe(true);
     removeWorktree(repo, wt);
     rmSync(repo, { recursive: true, force: true });
@@ -436,45 +415,16 @@ describe('worktree lifecycle (ADR-006)', () => {
       worktreePath: wt,
       branch: 'clockwork/sub/run',
       baseBranch: 'main',
-      hooksEnabled: false,
     });
     expect(res.ok, res.stderr ?? res.error).toBe(true);
     const toplevel = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: wt, encoding: 'utf8' }).trim();
-    expect(toplevel).toBe(wt);
+    expect(realpathSync(toplevel)).toBe(realpathSync(wt));
     expect(existsSync(path.join(wt, 'README.md'))).toBe(true);
     removeWorktree(sub, wt);
     rmSync(superRepo, { recursive: true, force: true });
     rmSync(wt, { recursive: true, force: true });
   });
 
-  it('fails closed when the empty hooks directory cannot be created', async () => {
-    const wt = path.join(repoDir + '-wt-hooksfail');
-    const first = await createWorktree({
-      repoPath: repoDir,
-      worktreePath: wt,
-      branch: 'clockwork/hooksfail',
-      baseBranch: 'main',
-      hooksEnabled: false,
-    });
-    expect(first.ok).toBe(true);
-    rmSync(path.join(wt, '.clockwork-hooks-empty'), { recursive: true, force: true });
-    writeFileSync(path.join(wt, '.clockwork-hooks-empty'), 'not-a-dir\n');
-    const second = await createWorktree({
-      repoPath: repoDir,
-      worktreePath: wt,
-      branch: 'clockwork/hooksfail',
-      baseBranch: 'main',
-      hooksEnabled: false,
-    });
-    expect(second.ok).toBe(false);
-    expect(second.error).toBe('worktree_error');
-    rmSync(wt, { recursive: true, force: true });
-    try {
-      git(repoDir, 'worktree', 'remove', '--force', wt);
-    } catch {
-      /* already gone */
-    }
-  });
 });
 
 describe('scratch dirs (no-repo tasks)', () => {

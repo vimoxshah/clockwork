@@ -16,13 +16,19 @@ export interface WorktreeResult {
   stderr?: string;
 }
 
-export function runGit(args: string[], cwd?: string, timeoutMs = 30_000): { code: number; out: string; err: string } {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: timeoutMs });
+export function runGit(args: string[], cwd?: string, timeoutMs = 30_000, skipHooks = false): { code: number; out: string; err: string } {
+  const gitArgs = skipHooks ? ['-c', 'core.hooksPath=/dev/null', ...args] : args;
+  const r = spawnSync('git', gitArgs, { cwd, encoding: 'utf8', timeout: timeoutMs });
   return {
     code: r.status ?? -1,
     out: (r.stdout ?? '').toString(),
     err: (r.stderr ?? '').toString(),
   };
+}
+
+/** Git in a run worktree: hooks stay off even if the agent edited a tracked hook. */
+export function runGitInWorktree(args: string[], cwd: string, timeoutMs = 30_000): { code: number; out: string; err: string } {
+  return runGit(args, cwd, timeoutMs, true);
 }
 
 export function isGitRepo(repoPath: string): boolean {
@@ -67,8 +73,6 @@ export interface CreateWorktreeOpts {
   worktreePath: string;
   branch: string;
   baseBranch: string | null;
-  /** S-84: hooks disabled by default for commands the run executes. */
-  hooksEnabled: boolean;
 }
 
 /**
@@ -178,7 +182,7 @@ function parseWorktreeList(porcelain: string): ListedWorktree[] {
 }
 
 function gitPath(worktreePath: string, name: string): string | null {
-  const r = runGit(['rev-parse', '--git-path', name], worktreePath);
+  const r = runGitInWorktree(['rev-parse', '--git-path', name], worktreePath);
   if (r.code !== 0) return null;
   const p = r.out.trim();
   if (!p) return null;
@@ -186,7 +190,7 @@ function gitPath(worktreePath: string, name: string): string | null {
 }
 
 function leftoverStatusClean(worktreePath: string): boolean {
-  const status = runGit(['status', '--porcelain', '--untracked-files=all'], worktreePath);
+  const status = runGitInWorktree(['status', '--porcelain', '--untracked-files=all'], worktreePath);
   if (status.code !== 0) return false;
   for (const line of status.out.split('\n')) {
     if (!line.trim()) continue;
@@ -215,9 +219,9 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!entry || entry.locked || entry.prunable) return null;
   if (entry.branch && entry.branch !== branch) return null;
 
-  const inside = runGit(['rev-parse', '--is-inside-work-tree'], worktreePath);
+  const inside = runGitInWorktree(['rev-parse', '--is-inside-work-tree'], worktreePath);
   if (inside.code !== 0 || inside.out.trim() !== 'true') return null;
-  const head = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
+  const head = runGitInWorktree(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath);
   if (head.code !== 0 || head.out.trim() !== branch) return null;
 
   const indexPath = gitPath(worktreePath, 'index');
@@ -229,8 +233,7 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!inspected.exists || inspected.interruptedOp) return null;
   if (!leftoverStatusClean(worktreePath)) return null;
 
-  if (!opts.hooksEnabled && !ensureEmptyHooksDir(worktreePath)) return null;
-  const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+  const sha = runGitInWorktree(['rev-parse', 'HEAD'], worktreePath);
   return {
     ok: true,
     worktreePath,
@@ -297,12 +300,7 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
       }
     }
 
-    // S-84: disable repo-managed hooks inside Clockwork worktrees unless opted in.
-    if (!opts.hooksEnabled && !ensureEmptyHooksDir(worktreePath)) {
-      return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: 'could not create empty hooks directory' };
-    }
-
-    const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
+    const sha = runGitInWorktree(['rev-parse', 'HEAD'], worktreePath);
     return {
       ok: true,
       worktreePath,
@@ -315,30 +313,10 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
   }
 }
 
-const EMPTY_HOOKS_DIR = '.clockwork-hooks-empty';
-
-/** S-84: empty hooks dir used by the run env; no repository config is written. */
-export function hooksDisabledGitEnv(worktreePath: string): Record<string, string> {
-  return {
-    GIT_CONFIG_COUNT: '1',
-    GIT_CONFIG_KEY_0: 'core.hooksPath',
-    GIT_CONFIG_VALUE_0: path.join(worktreePath, EMPTY_HOOKS_DIR),
-  };
-}
-
-function ensureEmptyHooksDir(worktreePath: string): boolean {
-  try {
-    mkdirSync(path.join(worktreePath, EMPTY_HOOKS_DIR), { recursive: true });
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Remove worktree; keep the branch (retention policy owns branches). */
 export function removeWorktree(repoPath: string, worktreePath: string): void {
   if (!existsSync(worktreePath)) return;
-  runGit(['worktree', 'remove', '--force', worktreePath], repoPath, 60_000);
+  runGit(['worktree', 'remove', '--force', worktreePath], repoPath, 60_000, true);
   rmSync(worktreePath, { recursive: true, force: true });
   runGit(['worktree', 'prune'], repoPath);
 }
@@ -365,7 +343,7 @@ export interface WorktreeState {
  */
 export function inspectWorktree(worktreePath: string): WorktreeState {
   if (!existsSync(worktreePath)) return { exists: false, dirty: false, interruptedOp: null };
-  const status = runGit(['status', '--porcelain', '--untracked-files=normal'], worktreePath);
+  const status = runGitInWorktree(['status', '--porcelain', '--untracked-files=normal'], worktreePath);
   const dirty = status.code === 0 && status.out.trim().length > 0;
   const markers: Array<[string, string]> = [
     ['rebase-merge', 'rebase'],
@@ -377,7 +355,7 @@ export function inspectWorktree(worktreePath: string): WorktreeState {
   ];
   let interruptedOp: string | null = null;
   for (const [marker, op] of markers) {
-    const r = runGit(['rev-parse', '--git-path', marker], worktreePath);
+    const r = runGitInWorktree(['rev-parse', '--git-path', marker], worktreePath);
     if (r.code !== 0) continue;
     const p = r.out.trim();
     if (p && existsSync(path.isAbsolute(p) ? p : path.join(worktreePath, p))) {
@@ -390,7 +368,7 @@ export function inspectWorktree(worktreePath: string): WorktreeState {
 
 /** Diffstat for the report (FR-15): name-only + numstat vs merge-base. */
 export function diffStat(worktreePath: string, baseSha: string): Array<{ path: string; additions: number; deletions: number; binary: boolean }> {
-  const r = runGit(['diff', '--numstat', baseSha], worktreePath);
+  const r = runGitInWorktree(['diff', '--numstat', baseSha], worktreePath);
   if (r.code !== 0) return [];
   return r.out
     .split('\n')
@@ -410,7 +388,7 @@ export function diffStat(worktreePath: string, baseSha: string): Array<{ path: s
 
 /** Did the agent commit anything? (S-39 / committedSomething in report) */
 export function hasCommitsBeyondBase(worktreePath: string, baseSha: string): boolean {
-  const r = runGit(['rev-list', '--count', `${baseSha}..HEAD`], worktreePath);
+  const r = runGitInWorktree(['rev-list', '--count', `${baseSha}..HEAD`], worktreePath);
   return r.code === 0 && parseInt(r.out.trim() || '0', 10) > 0;
 }
 

@@ -90,7 +90,7 @@ interface RunnerIO { onUsage; onPermissionRequest; onHeartbeat; onArtifact }
   row is still marked `failed`/`orphaned` (S-31/S-81, ADR-011 — re-adoption
   is out of scope). Recovery does not write `report_json` from the journal.
   The sweep journals `orphan_terminated` and says the runner was terminated
-  only when that kill actually ran. A genuine orphaned runner-child is still
+  only when that kill was actually sent. A genuine orphaned runner-child is still
   group-killed. Unknown worktrees are quarantined without deleting them
   (S-33). A runner child that fails to spawn fails that run as `spawn_failed`
   with a report and does not take the daemon down.

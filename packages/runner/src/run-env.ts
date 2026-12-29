@@ -56,5 +56,10 @@ export function buildRunEnv(
   // keychain ACL check above.
   if (source.USER) env.USER = source.USER;
   if (source.LOGNAME) env.LOGNAME = source.LOGNAME;
+  // S-84: one GIT_CONFIG_PARAMETERS value survives Codex env stripping better
+  // than GIT_CONFIG_KEY_0, and /dev/null cannot be populated by the agent.
+  const hooksOff = `'core.hooksPath=/dev/null'`;
+  const existing = source.GIT_CONFIG_PARAMETERS?.trim();
+  env.GIT_CONFIG_PARAMETERS = existing ? `${existing} ${hooksOff}` : hooksOff;
   return { ...env, ...extra };
 }
