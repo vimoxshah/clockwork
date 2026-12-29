@@ -1512,6 +1512,10 @@ const FAILURE_GUIDANCE: Record<string, { title: string; next: string }> = {
     title: 'Repository problem',
     next: 'Check that the path exists, has commits, and the base branch resolves.',
   },
+  spawn_failed: {
+    title: 'Runner failed to start',
+    next: 'Clockwork could not spawn the runner child. Check the daemon install and try the run again.',
+  },
 };
 
 function FailureBanner({ reason }: { reason: string | null }): JSX.Element | null {

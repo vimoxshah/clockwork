@@ -388,13 +388,53 @@ export class RunManager {
       prefix.length > 0
         ? [...prefix.slice(1), this.deps.runnerChildModule, specPath, nonce]
         : [this.deps.runnerChildModule, specPath, nonce];
-    const child = spawn(bin, rest, {
-      detached: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env,
+    let child: ChildProcess;
+    try {
+      child = spawn(bin, rest, {
+        detached: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env,
+      });
+    } catch (e) {
+      // spawn() throws synchronously for some failures (E2BIG, invalid args).
+      this.failRun(runId, 'spawn_failed', String(e), this.deps.clock.now());
+      return;
+    }
+    // Node reports a failed spawn (ENOENT, EACCES, EAGAIN) as an 'error' event
+    // after spawn() returns. Without a listener that event is an uncaught
+    // exception and takes the daemon down with every other live run.
+    // After a successful spawn, child.pid is set; a later 'error' must not
+    // drop a live child — close/watchdog own unexpected death.
+    child.on('error', (err) => {
+      if (child.pid != null) {
+        this.recordEvent(this.deps.clock.now(), runId, 'ipc_error', { error: String(err) });
+        return;
+      }
+      this.liveChildren.delete(runId);
+      const cur = this.getRun(runId);
+      if (!cur || ['completed', 'failed', 'cancelled', 'budget_exceeded', 'timed_out'].includes(cur.state)) return;
+      this.failRun(runId, 'spawn_failed', String(err), this.deps.clock.now());
     });
-    const pgid = child.pid!;
+    // Successful spawn assigns pid before spawn() returns. A failed spawn
+    // leaves pid undefined and emits 'error' on the next tick. Tests that mock
+    // spawn() return a pid and never emit 'spawn', so waiting on that event
+    // would stall credential delivery and approval IPC.
+    if (child.pid == null) {
+      const spawned = await waitForChildSpawn(child);
+      if (!spawned.ok || child.pid == null) {
+        this.failRun(runId, 'spawn_failed', spawned.ok ? 'child process had no pid' : String(spawned.error), this.deps.clock.now());
+        return;
+      }
+    }
+    const pgid = child.pid;
     this.liveChildren.set(runId, child);
+
+    // Persist identity BEFORE marking running. A crash between spawn and this
+    // write used to leave a detached child with a preparing row that recovery
+    // treated as "no child yet", then started a second run beside the orphan.
+    this.deps.db
+      .prepare('UPDATE runs SET pid=?, pgid=?, proc_started_at=?, heartbeat_at=?, journal_path=?, started_at=? WHERE id=?')
+      .run(child.pid, pgid, now, now, path.join(runDir, 'stream.jsonl'), now, runId);
 
     // ADR-035: BYOK credential travels over stdin, never env. macOS exposes a
     // process's exec-time environment to any other same-user process via
@@ -415,8 +455,8 @@ export class RunManager {
     }
 
     this.deps.db
-      .prepare('UPDATE runs SET pid=?, pgid=?, proc_started_at=?, heartbeat_at=?, journal_path=?, started_at=?, state=? , state_changed_at=? WHERE id=?')
-      .run(child.pid, pgid, now, now, path.join(runDir, 'stream.jsonl'), now, 'running', now, runId);
+      .prepare('UPDATE runs SET state=?, state_changed_at=? WHERE id=?')
+      .run('running', now, runId);
     this.recordEvent(now, runId, 'state_changed', { to: 'running' });
     this.deps.broadcast({ type: 'run.state_changed', runId, state: 'running', at: now });
 
@@ -1240,12 +1280,13 @@ export class RunManager {
     if (!r || ['completed','failed','cancelled','budget_exceeded','timed_out'].includes(r.state)) return;
     this.deps.safetyJournal.record('preflight_failure', `${reason}: ${message}`, runId);
     this.deps.db
-      .prepare('UPDATE runs SET state=?, state_changed_at=?, ended_at=?, outcome_reason=? WHERE id=?')
-      .run('failed', now, now, reason, runId);
+      .prepare('UPDATE runs SET state=?, state_changed_at=?, ended_at=?, outcome_reason=?, report_json=? WHERE id=?')
+      .run('failed', now, now, reason, JSON.stringify(this.preflightReport(r, reason, message, now)), runId);
     this.recordEvent(now, runId, 'state_changed', { to: 'failed', reason });
     this.deps.notify('run_failed', 'Clockwork run failed', `${reason}: ${message}`);
     const spec = JSON.parse(r.jobspec_json) as JobSpec;
     this.releaseMutex(spec);
+    this.deps.keepAwake?.release(runId);
     this.pump();
   }
 
@@ -1357,6 +1398,44 @@ export class RunManager {
   }
 
   // ---------- supervision primitives ----------
+  private runOwnsPgid(r: RunRow): boolean {
+    if (!r.pgid || r.pgid <= 1) return false;
+    if (r.pgid === daemonPgid()) return false;
+    return runPsPids().some((line) => lineOwnsRun(line, r.pgid!, r.id));
+  }
+
+  private preflightReport(r: RunRow, reason: string, message: string, now: number): Record<string, unknown> {
+    let spec: Partial<JobSpec> = {};
+    try {
+      spec = JSON.parse(r.jobspec_json) as JobSpec;
+    } catch {
+      spec = {};
+    }
+    return {
+      runId: r.id,
+      taskId: r.task_id,
+      taskName: spec.taskName ?? r.task_id,
+      profile: spec.profile ? { slug: spec.profile.slug, name: spec.profile.name, color: spec.profile.color, glyph: spec.profile.glyph } : null,
+      engine: spec.engine ?? 'cli',
+      cliVersion: null,
+      state: 'failed',
+      failureReason: reason,
+      summary: `${reason}: ${message}`,
+      branch: spec.branch ?? r.branch,
+      baseSha: null,
+      committedSomething: false,
+      sandboxed: null,
+      worktreeState: null,
+      diffStat: [],
+      artifacts: [],
+      transcriptPath: null,
+      costUsd: r.cost_usd ?? 0,
+      turns: r.turns ?? 0,
+      startedAt: r.started_at,
+      endedAt: now,
+    };
+  }
+
   private killGroupIdentityVerified(r: RunRow): void {
     if (!r.pgid) return;
     const pgid: number = r.pgid;
@@ -1524,22 +1603,40 @@ export class RunManager {
       .all() as unknown as RunRow[];
     requeued = transient.length; // queued rows are simply re-pumped
 
-    // preparing rows without children: reset to queued (no worktree yet by construction)
+    // preparing rows: a leftover worktree is reused on the next start (S-30).
+    // A child that was already spawned is an orphan even if the running write
+    // never landed — requeueing that row would start a second run beside it.
     const prep = this.deps.db.prepare(`SELECT * FROM runs WHERE state='preparing'`).all() as unknown as RunRow[];
+    const started: RunRow[] = [];
     for (const r of prep) {
+      const pgid = r.pgid ?? findRunnerPgidForRun(r.id);
+      if (pgid || r.pid) {
+        started.push({ ...r, pgid: pgid ?? r.pgid });
+        continue;
+      }
       this.deps.db.prepare('UPDATE runs SET state=?, state_changed_at=? WHERE id=?').run('queued', now, r.id);
       requeued++;
     }
 
-    // S-31: running/waiting/finalizing rows — terminate orphans, journal-based reports
-    const actives = this.deps.db
-      .prepare(`SELECT * FROM runs WHERE state IN ('running','waiting_approval','finalizing')`)
-      .all() as unknown as RunRow[];
+    // S-31: running/waiting/finalizing rows, plus preparing rows whose child
+    // already spawned — terminate orphans, journal-based reports
+    const startedIds = new Set(started.map((r) => r.id));
+    const actives = [
+      ...started,
+      ...(this.deps.db
+        .prepare(`SELECT * FROM runs WHERE state IN ('running','waiting_approval','finalizing')`)
+        .all() as unknown as RunRow[]),
+    ];
     for (const r of actives) {
       const alive = r.pgid ? isGroupAlive(r.pgid) : false;
       if (alive) {
-        this.killGroupIdentityVerified(r);
-        orphaned++;
+        // Preparing-row recovery is new: only kill a group that still belongs
+        // to this run. A reused pid must not take down an unrelated process.
+        // The historical S-31 running-row path keeps its existing kill.
+        if (!startedIds.has(r.id) || this.runOwnsPgid(r)) {
+          this.killGroupIdentityVerified(r);
+          orphaned++;
+        }
       }
       // assemble truthful failed report from whatever we have
       this.deps.safetyJournal.record('orphan_terminated', `pgid=${r.pgid ?? '?'}`, r.id);
@@ -1634,8 +1731,31 @@ function appendEventFile(runDir: string, obj: unknown): void {
   } catch {}
 }
 function runPsPids(): string[] {
-  const r = spawnSyncCapture('/bin/ps', ['-eo', 'pgid,pid,command']);
+  // -ww: do not truncate long runner-child command lines, or the run id falls off.
+  const r = spawnSyncCapture('/bin/ps', ['-ww', '-eo', 'pgid,pid,command']);
   return r.split('\n');
+}
+
+function daemonPgid(): number | null {
+  const r = spawnSyncCapture('/bin/ps', ['-o', 'pgid=', '-p', String(process.pid)]).trim();
+  const pgid = parseInt(r, 10);
+  return Number.isFinite(pgid) ? pgid : null;
+}
+
+function parsePsPgid(line: string): number | null {
+  const pgid = parseInt(line.trim().split(/\s+/)[0] ?? '', 10);
+  return Number.isFinite(pgid) ? pgid : null;
+}
+
+function commandHasToken(command: string, token: string): boolean {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|[^A-Za-z0-9._-])${escaped}(?:[^A-Za-z0-9._-]|$)`).test(command);
+}
+
+function lineOwnsRun(line: string, pgid: number, runId: string): boolean {
+  if (parsePsPgid(line) !== pgid) return false;
+  if (!line.includes('runner-child')) return false;
+  return commandHasToken(line, runId) || line.includes(`${path.sep}runs${path.sep}${runId}${path.sep}`);
 }
 function isGroupAlive(pgid: number): boolean {
   try {
@@ -1644,6 +1764,37 @@ function isGroupAlive(pgid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** Resolve spawn success/failure. The 'error' listener also keeps ENOENT from crashing the daemon. */
+function waitForChildSpawn(child: ChildProcess): Promise<{ ok: true } | { ok: false; error: Error }> {
+  return new Promise((resolve) => {
+    const onSpawn = () => {
+      child.off('error', onError);
+      resolve({ ok: true });
+    };
+    const onError = (error: Error) => {
+      child.off('spawn', onSpawn);
+      resolve({ ok: false, error });
+    };
+    child.once('spawn', onSpawn);
+    child.once('error', onError);
+  });
+}
+
+/**
+ * Find a detached runner-child whose argv names this run, for the crash window
+ * after spawn and before pid/pgid were written.
+ */
+function findRunnerPgidForRun(runId: string): number | null {
+  const self = daemonPgid();
+  for (const line of runPsPids()) {
+    const pgid = parsePsPgid(line);
+    if (pgid == null || pgid <= 1 || pgid === self) continue;
+    if (!lineOwnsRun(line, pgid, runId)) continue;
+    return pgid;
+  }
+  return null;
 }
 function spawnSyncCapture(bin: string, args: string[]): string {
   const r = spawnSync(bin, args, { encoding: 'utf8' });
