@@ -10,7 +10,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createMigrator, loadMigrationsFrom, type DB } from '../src/db.js';
@@ -235,6 +235,46 @@ describe('proofOfWorkHtml — redactPaths', () => {
     });
     const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
     expect(html).not.toContain(repo);
+    expect(html).toContain('[redacted]');
+  });
+
+  it('does not throw when redactPaths is set and the summary is not a string', () => {
+    const id = seedRun({
+      jobspec: { repoPath: '/Users/alice/secret-repo' },
+      report: { summary: 42 as unknown as string },
+    });
+    expect(() => proofOfWorkHtml(db, id, { redactPaths: true })).not.toThrow();
+    const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
+    expect(html).toContain('42');
+  });
+
+  it('redacts a resolved symlink path that appears in the summary', () => {
+    const real = path.join(dir, 'real-repo');
+    const link = path.join(dir, 'link-repo');
+    mkdirSync(real, { recursive: true });
+    try {
+      symlinkSync(real, link);
+    } catch {
+      return;
+    }
+    const id = seedRun({
+      jobspec: { repoPath: link },
+      report: { summary: `repo_preflight: Not a git repository: ${real}` },
+    });
+    const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
+    expect(html).not.toContain(real);
+    expect(html).toContain('[redacted]');
+  });
+
+  it('redacts a repo path that was truncated by the failRun length cap', () => {
+    const repo = '/Users/alice/very-secret-repository-path';
+    const truncated = repo.slice(0, 24);
+    const id = seedRun({
+      jobspec: { repoPath: repo },
+      report: { summary: `repo_preflight: Not a git repository: ${truncated}` },
+    });
+    const html = proofOfWorkHtml(db, id, { redactPaths: true }) as string;
+    expect(html).not.toContain(truncated);
     expect(html).toContain('[redacted]');
   });
 });

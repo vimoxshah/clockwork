@@ -10,7 +10,7 @@
  * Owns no table. Reads `runs` only (report_json + jobspec_json fallback for
  * runs whose report has not landed yet).
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { maskSecrets } from '@clockwork/runner';
 import { ProofOfWorkOptions } from '@clockwork/shared';
 import type { DB } from './db.js';
@@ -65,14 +65,34 @@ interface ReportShape {
   taskName?: string;
 }
 
+function resolvedPathVariants(p: string): string[] {
+  const out = [p];
+  try {
+    const real = realpathSync(p);
+    if (real && real !== p) out.push(real);
+  } catch {
+    /* path may already be gone */
+  }
+  return out;
+}
+
 /** Replace known repo/worktree/branch strings so redactPaths covers error text too. */
-function redactKnownPaths(text: string | null, paths: Array<string | null | undefined>): string | null {
+function redactKnownPaths(text: unknown, paths: Array<string | null | undefined>): string | null {
   if (text == null) return null;
-  let out = text;
-  const unique = [...new Set(paths.filter((p): p is string => typeof p === 'string' && p.length > 1))].sort(
-    (a, b) => b.length - a.length,
-  );
-  for (const p of unique) out = out.split(p).join('[redacted]');
+  let out = typeof text === 'string' ? text : String(text);
+  const variants = paths
+    .filter((p): p is string => typeof p === 'string' && p.length > 1)
+    .flatMap(resolvedPathVariants);
+  const unique = [...new Set(variants)].sort((a, b) => b.length - a.length);
+  for (const p of unique) {
+    out = out.split(p).join('[redacted]');
+    // failRun caps the summary, so a path at the end may be truncated.
+    const minPrefix = Math.min(p.length - 1, Math.max(12, Math.floor(p.length * 0.6)));
+    for (let n = p.length - 1; n >= minPrefix; n--) {
+      const prefix = p.slice(0, n);
+      if (out.includes(prefix)) out = out.split(prefix).join('[redacted]');
+    }
+  }
   return out;
 }
 

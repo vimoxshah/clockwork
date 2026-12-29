@@ -12,6 +12,7 @@ import path from 'node:path';
 import { BudgetGuard } from './budget-guard.js';
 import { classifyError } from './stream-parser.js';
 import { buildRunEnv } from './run-env.js';
+import { hooksDisabledGitEnv } from './worktree.js';
 import { applySandbox, toolCacheEnv, type SandboxSpec } from './sandbox.js';
 import type {
   AgentRunner,
@@ -78,7 +79,7 @@ export class CodexRunner implements AgentRunner {
         ...(job.model ? ['-c', `model="${job.model}"`] : []),
         buildPrompt(job),
       ];
-      const env = buildRunEnv(toolCacheEnv());
+      const env = buildRunEnv({ ...toolCacheEnv(), ...hooksDisabledGitEnv(ctx.worktreePath) });
 
       let wrapped: string[];
       let profilePath: string | null = null;

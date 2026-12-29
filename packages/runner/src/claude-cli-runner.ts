@@ -33,6 +33,7 @@ import { PermissionServer } from './permission-server.js';
 import { evaluateCommand } from './deny-list.js';
 import { writeFloorHook, floorHookCommand, floorHookSettings } from './floor-hook.js';
 import { buildRunEnv } from './run-env.js';
+import { hooksDisabledGitEnv } from './worktree.js';
 
 const GRACE_MS = 30_000;
 const DEFAULT_DISK_FLOOR_BYTES = 2 * 1024 * 1024 * 1024; // S-88
@@ -211,6 +212,7 @@ export class ClaudeCliRunner implements AgentRunner {
       SHELL: '/bin/zsh',
       MCP_TOOL_TIMEOUT: String(Math.max(60_000, timeoutMs)),
       ...toolCacheEnv(),
+      ...hooksDisabledGitEnv(ctx.worktreePath),
     });
 
     const child = spawn(fullArgv[0]!, fullArgv.slice(1), {

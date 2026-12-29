@@ -67,7 +67,7 @@ export interface CreateWorktreeOpts {
   worktreePath: string;
   branch: string;
   baseBranch: string | null;
-  /** S-84: hooks disabled by default via per-worktree core.hooksPath override. */
+  /** S-84: hooks disabled by default for commands the run executes. */
   hooksEnabled: boolean;
 }
 
@@ -229,7 +229,7 @@ function reuseExistingWorktree(opts: CreateWorktreeOpts): WorktreeResult | null 
   if (!inspected.exists || inspected.interruptedOp) return null;
   if (!leftoverStatusClean(worktreePath)) return null;
 
-  if (!opts.hooksEnabled) disableWorktreeHooks(opts.repoPath, worktreePath);
+  if (!opts.hooksEnabled && !ensureEmptyHooksDir(worktreePath)) return null;
   const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
   return {
     ok: true,
@@ -282,9 +282,15 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
     // Clean any stale branch/worktree rows pointing at our paths.
     runGit(['worktree', 'prune'], repoPath);
 
+    const branchExisted = runGit(['rev-parse', '--verify', `refs/heads/${branch}`], repoPath).code === 0;
     const add = runGit(['worktree', 'add', '-b', branch, worktreePath, baseRef], repoPath, 60_000);
     if (add.code !== 0) {
-      // Branch may already exist from a crashed prior attempt — reuse it.
+      // Fallback checkout is only valid when the branch already existed. If
+      // `-b` failed first, the fallback's "invalid reference" or "already
+      // exists" hides the error that actually explains the failure.
+      if (!branchExisted) {
+        return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: add.err };
+      }
       const retry = runGit(['worktree', 'add', worktreePath, branch], repoPath, 60_000);
       if (retry.code !== 0) {
         return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: retry.err || add.err };
@@ -292,7 +298,9 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
     }
 
     // S-84: disable repo-managed hooks inside Clockwork worktrees unless opted in.
-    if (!opts.hooksEnabled) disableWorktreeHooks(repoPath, worktreePath);
+    if (!opts.hooksEnabled && !ensureEmptyHooksDir(worktreePath)) {
+      return { ok: false, basedOnLocalState: basedOnLocal, error: 'worktree_error', stderr: 'could not create empty hooks directory' };
+    }
 
     const sha = runGit(['rev-parse', 'HEAD'], worktreePath);
     return {
@@ -307,20 +315,24 @@ function createWorktreeOnce(opts: CreateWorktreeOpts, allowReuse: boolean): Work
   }
 }
 
-/**
- * S-84: point this worktree at an empty hooks dir without writing
- * `core.hooksPath` into the shared repository config. Git only honours
- * per-worktree config after `extensions.worktreeConfig` is enabled; that
- * flag is the one shared write required for the override to stay local.
- */
-function disableWorktreeHooks(repoPath: string, worktreePath: string): void {
-  const hookDir = path.join(worktreePath, '.clockwork-hooks-empty');
-  mkdirSync(hookDir, { recursive: true });
-  const ext = runGit(['config', '--get', 'extensions.worktreeConfig'], repoPath);
-  if (ext.out.trim() !== 'true') {
-    runGit(['config', 'extensions.worktreeConfig', 'true'], repoPath);
+const EMPTY_HOOKS_DIR = '.clockwork-hooks-empty';
+
+/** S-84: empty hooks dir used by the run env; no repository config is written. */
+export function hooksDisabledGitEnv(worktreePath: string): Record<string, string> {
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.hooksPath',
+    GIT_CONFIG_VALUE_0: path.join(worktreePath, EMPTY_HOOKS_DIR),
+  };
+}
+
+function ensureEmptyHooksDir(worktreePath: string): boolean {
+  try {
+    mkdirSync(path.join(worktreePath, EMPTY_HOOKS_DIR), { recursive: true });
+    return true;
+  } catch {
+    return false;
   }
-  runGit(['config', '--worktree', 'core.hooksPath', hookDir], worktreePath);
 }
 
 /** Remove worktree; keep the branch (retention policy owns branches). */

@@ -11,6 +11,7 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildRunEnv } from './run-env.js';
+import { hooksDisabledGitEnv } from './worktree.js';
 import { applySandbox, toolCacheEnv, type SandboxSpec } from './sandbox.js';
 
 export interface ApiAgentJob {
@@ -144,7 +145,7 @@ export async function execTool(name: string, args: Record<string, string>, cwd: 
       const wrapped = sandboxResult.argv;
       const { stdout } = await run(wrapped[0]!, wrapped.slice(1), {
         cwd,
-        env: buildRunEnv(toolCacheEnv()),
+        env: buildRunEnv({ ...toolCacheEnv(), ...hooksDisabledGitEnv(cwd) }),
         timeout: 120_000,
         maxBuffer: 4 * 1024 * 1024,
       });

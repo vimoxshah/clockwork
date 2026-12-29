@@ -23,10 +23,19 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   waiting 10s cannot make a locked, dirty, or mismatched leftover reusable.
 - Recovery of `running`, `waiting_approval`, and `finalizing` rows kills a
   process group only when it still identifies as that run's `runner-child`.
-  A reused pid is left alone; a genuine orphaned runner is still terminated.
-- Disabling git hooks in a Clockwork worktree no longer writes
-  `core.hooksPath` into the shared repository config. The worktree still
-  defaults to hooks off (S-84).
+  A reused pid is left alone; a leftover group whose runner-child has already
+  exited is not killed; a genuine orphaned runner is still terminated. The
+  sweep journals `orphan_terminated` and tells the user the runner was
+  terminated only when that kill ran. Recovery marks the row orphaned and
+  does not write a journal-based `report_json`.
+- Disabling git hooks for a Clockwork run no longer writes `core.hooksPath`
+  or `extensions.worktreeConfig` into the user's repository. The run env
+  points git at an empty hooks directory (S-84). Bare, submodule, and
+  `core.worktree` layouts keep working.
+- A failed `git worktree add -b` reports that command's stderr. The fallback
+  checkout runs only when the branch already existed, so a lock failure is
+  not replaced by `invalid reference` and a hook failure is not replaced by
+  `already exists`.
 - Recover a run interrupted during `preparing` after a successful
   `git worktree add`, but only reuse a leftover that is unlocked, indexed,
   and clean. A locked, dirty, mismatched, or in-progress leftover fails

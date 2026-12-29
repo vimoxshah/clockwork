@@ -9,6 +9,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { buildRunEnv } from './run-env.js';
+import { hooksDisabledGitEnv } from './worktree.js';
 import { applySandbox, toolCacheEnv, type SandboxSpec } from './sandbox.js';
 import type { AgentRunner, JobContext, JobSpecLike, RunOutcome } from '@clockwork/shared';
 
@@ -49,7 +50,7 @@ export class OpenCodeRunner implements AgentRunner {
   private execute(job: JobSpecLike, ctx: JobContext): Promise<RunOutcome> {
     return new Promise<RunOutcome>((resolve) => {
       const argv = ['run', buildPrompt(job)];
-      const env = buildRunEnv(toolCacheEnv());
+      const env = buildRunEnv({ ...toolCacheEnv(), ...hooksDisabledGitEnv(ctx.worktreePath) });
 
       let wrapped: string[];
       let profilePath: string | null = null;

@@ -1650,14 +1650,18 @@ export class RunManager {
       if (ownedPgid) {
         this.killGroupIdentityVerified({ ...r, pgid: ownedPgid });
         orphaned++;
+        this.deps.safetyJournal.record('orphan_terminated', `pgid=${ownedPgid}`, r.id);
+        this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; the runner was terminated (orphaned).');
+      } else {
+        // ps failed, the stored pid was reused, or the runner-child already
+        // exited. A leftover group whose runner-child is gone is not killed.
+        this.deps.safetyJournal.record('orphan_not_terminated', `pgid=${r.pgid ?? '?'}`, r.id);
+        this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; it was marked orphaned. No matching runner process was terminated.');
       }
-      // assemble truthful failed report from whatever we have
-      this.deps.safetyJournal.record('orphan_terminated', `pgid=${r.pgid ?? '?'}`, r.id);
       this.deps.db
         .prepare('UPDATE runs SET state=?, state_changed_at=?, ended_at=?, outcome_reason=? WHERE id=?')
         .run('failed', now, now, 'orphaned', r.id);
       this.recordEvent(now, r.id, 'state_changed', { to: 'failed', reason: 'orphaned' });
-      this.deps.notify('run_failed', 'Clockwork run interrupted', 'The daemon restarted during this run; it was terminated safely (orphaned). Report assembled from the on-disk journal.');
     }
 
     // S-33: orphan worktree reconciliation — quarantine list, NEVER auto-delete

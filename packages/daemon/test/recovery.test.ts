@@ -5,7 +5,7 @@
  * journal-report); S-81 reboot sweep ordering; spawn failure stays in-process.
  */
 import { afterEach, beforeAll, afterAll, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -179,25 +179,34 @@ describe('S-31: orphaned runner terminated + failed/orphaned with notification',
     const pgid = stranger.pid!;
     const runId = seedRunningRow(pgid);
 
+    const notices: string[] = [];
+    const journalPath = path.join(dir, 'journal-s31-reuse.jsonl');
     const rm = new RunManager({
       db,
       clock: new FakeClock(Date.now()),
       dataDir: path.join(dir, 'data-s31-reuse'),
       runnerChildModule: '/nonexistent.js',
-      notify: () => {},
+      notify: (_kind, _title, body) => notices.push(body),
       broadcast: () => {},
-      safetyJournal: new SafetyJournal(path.join(dir, 'journal-s31-reuse.jsonl')),
+      safetyJournal: new SafetyJournal(journalPath),
     });
     const res = rm.recoverySweep();
     await new Promise((r) => setTimeout(r, 100));
     expect(groupAlive(pgid)).toBe(true);
-    const row = db.prepare('SELECT state, outcome_reason FROM runs WHERE id=?').get(runId) as {
+    const row = db.prepare('SELECT state, outcome_reason, report_json FROM runs WHERE id=?').get(runId) as {
       state: string;
       outcome_reason: string | null;
+      report_json: string | null;
     };
     expect(row.state).toBe('failed');
     expect(row.outcome_reason).toBe('orphaned');
+    expect(row.report_json).toBeNull();
     expect(res.orphanedTerminated).toBe(0);
+    expect(notices.join('\n')).not.toContain('terminated safely');
+    expect(notices.join('\n')).toContain('No matching runner process was terminated');
+    const journal = readFileSync(journalPath, 'utf8');
+    expect(journal).toContain('"kind":"orphan_not_terminated"');
+    expect(journal).not.toContain('"kind":"orphan_terminated"');
   });
 });
 

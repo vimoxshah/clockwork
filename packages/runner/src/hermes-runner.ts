@@ -22,6 +22,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildRunEnv } from './run-env.js';
+import { hooksDisabledGitEnv } from './worktree.js';
 import { applySandbox, toolCacheEnv, type SandboxSpec } from './sandbox.js';
 import type { AgentRunner, JobContext, JobSpecLike, RunOutcome } from '@clockwork/shared';
 
@@ -111,7 +112,7 @@ export class HermesRunner implements AgentRunner {
       }
       const child: ChildProcess = spawn(wrapped[0]!, wrapped.slice(1), {
         cwd: ctx.worktreePath,
-        env: buildRunEnv({ HERMES_NONINTERACTIVE: '1', TERMINAL_CWD: ctx.worktreePath, ...toolCacheEnv() }),
+        env: buildRunEnv({ HERMES_NONINTERACTIVE: '1', TERMINAL_CWD: ctx.worktreePath, ...toolCacheEnv(), ...hooksDisabledGitEnv(ctx.worktreePath) }),
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
