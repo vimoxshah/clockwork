@@ -114,6 +114,29 @@ dd{margin:0;text-align:right}
 .policy [aria-pressed=true]{color:#ffd599;border-color:var(--amber);background:#ffbe6114}
 .policy [aria-pressed=true]:before{content:'✓ '}
 .reset{margin-left:auto;text-decoration:underline;text-underline-offset:4px}
+/* Native radios keep the app tour usable without scripts or animation. */
+.tour { border-top:1px solid var(--line); padding:44px 0 64px }
+.tour h2 { margin:6px 0 22px; font-size:clamp(32px,3.4vw,52px); line-height:1.1 }
+.tour fieldset { border:0; padding:0; margin:0; min-width:0 }
+.tour label {
+  display:inline-flex; align-items:center; justify-content:center; min-height:46px;
+  padding:0 18px; cursor:pointer; border-bottom:3px solid var(--line); color:var(--dim);
+}
+.tour label:hover { color:var(--cream) }
+.tour input:focus-visible + label { outline:3px solid #79caff; outline-offset:2px }
+.tour input:checked + label { color:var(--amber); border-color:currentColor; font-weight:700 }
+.tour figure { display:none; margin-top:24px; grid-template-columns:minmax(0,2fr) 1fr; gap:5%; align-items:center }
+#view-book:checked ~ .book, #view-month:checked ~ .month, #view-review:checked ~ .review { display:grid }
+.tour img { display:block; width:100%; height:auto; border:1px solid var(--line); border-radius:12px }
+.tour figcaption { color:var(--dim); max-width:38ch }
+.tour figcaption strong { display:block; margin-bottom:10px; color:var(--cream); font-size:23px; line-height:1.2 }
+.tour figcaption a { display:inline-flex; align-items:center; min-height:44px; margin-top:8px; color:var(--amber) }
+@media(max-width:760px) {
+  .tour { padding:32px 0 }
+  .tour label { padding:0 6px; font-size:15px }
+  .tour figure { grid-template-columns:1fr; gap:16px }
+  .tour figcaption strong { font-size:20px }
+}
 .paper{background:#faf2df;color:var(--ink);padding:88px 0}
 .paper .micro,.paper a:hover{color:#894515}
 .paper :focus-visible{outline-color:#2655c0}
@@ -850,6 +873,55 @@ dl{font-size:12px}
 <button aria-pressed="false" id="skip">Skip</button>
 <button class="reset" id="restart">↺ Reset demo</button></div>
 <noscript>This example requires JavaScript. The Mac misses its 02:00 job and wakes at 06:00. Run late catches up inside a six-hour window. Skip waits until tomorrow.</noscript></section>
+<section class="wrap tour" aria-labelledby="tour-title">
+  <div class="micro">App screenshots · Earlier builds · Sample data</div>
+  <h2 id="tour-title">From booking to review.</h2>
+  <fieldset>
+    <legend class="sr-only">Choose a Clockwork screenshot</legend>
+    <input class="sr-only" type="radio" name="view" id="view-book" checked>
+    <label for="view-book">Composer</label>
+    <input class="sr-only" type="radio" name="view" id="view-month">
+    <label for="view-month">Calendar</label>
+    <input class="sr-only" type="radio" name="view" id="view-review">
+    <label for="view-review">Report</label>
+    <figure class="book">
+      <img src="screens/02-task-composer-1200.webp"
+           srcset="screens/02-task-composer-1200.webp 1200w, screens/02-task-composer-1600.webp 1600w"
+           sizes="(max-width:760px) 89vw, (max-width:1000px) 57vw, min(55vw,824px)"
+           width="1200" height="750" loading="lazy" decoding="async"
+           alt="The Book a run form with a nightly dependency triage prompt, agent profile and repository selector.">
+      <figcaption>
+        <strong>Start with a question.</strong>
+        Pick a template or write a prompt. Choose the repository and the agent that will run the job.<br>
+        <a href="screens/02-task-composer-3200.webp">View full-size composer ↗</a>
+      </figcaption>
+    </figure>
+    <figure class="month">
+      <img src="screens/01-calendar-month-1200.webp"
+           srcset="screens/01-calendar-month-1200.webp 1200w, screens/01-calendar-month-1600.webp 1600w"
+           sizes="(max-width:760px) 89vw, (max-width:1000px) 57vw, min(55vw,824px)"
+           width="1200" height="750" loading="lazy" decoding="async"
+           alt="September month view with recurring jobs across the week and a selected day’s schedule.">
+      <figcaption>
+        <strong>See the week ahead.</strong>
+        Check when the next sweep is booked and what else is scheduled for that day.<br>
+        <a href="screens/01-calendar-month-3200.webp">View full-size calendar ↗</a>
+      </figcaption>
+    </figure>
+    <figure class="review">
+      <img src="screens/v014-04-report-open-pr-confirm-1200.webp"
+           srcset="screens/v014-04-report-open-pr-confirm-1200.webp 1200w, screens/v014-04-report-open-pr-confirm-1600.webp 1600w"
+           sizes="(max-width:760px) 89vw, (max-width:1000px) 57vw, min(55vw,824px)"
+           width="1200" height="750" loading="lazy" decoding="async"
+           alt="Dependency triage report showing changed files and the Push and open PR confirmation beside Cancel.">
+      <figcaption>
+        <strong>Decide what ships.</strong>
+        Review the changes before pushing a branch. You can cancel at the confirmation step.<br>
+        <a href="screens/v014-04-report-open-pr-confirm-2240.webp">View full-size report ↗</a>
+      </figcaption>
+    </figure>
+  </fieldset>
+</section>
 <section id="trust" class="paper">
 <div class="wrap">
 <div class="split">
